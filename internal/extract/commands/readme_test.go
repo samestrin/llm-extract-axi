@@ -359,23 +359,80 @@ func TestReadmeConfigurationEnvVarsAreRead(t *testing.T) {
 	}
 }
 
-// TestReadmeLimitsMatchCatalogException defends the six model-input facts
-// against drifting apart between the README Limits section and the catalog
-// entry's exception field: a bound renamed or a number changed in one place
-// and not the other leaves the admission evidence describing another tool.
-// It checks the tokens, not every clause.
+// limitsExceptionPreamble is the catalog exception field's opening sentence,
+// which names the audit rather than stating an exception.
+const limitsExceptionPreamble = "Two stated exceptions, named by principle as in docs/axi-audit.md."
+
+// limitsMappedClauses maps each catalog exception clause that README ## Limits
+// states to its exact, whole README Limits line. The clause text is the key
+// verbatim from docs/axi-catalog-entry.yaml's exception field; the value is
+// the full bullet verbatim from README.md. A token check let a reworded line
+// pass while the admission evidence described another tool; an exact pair
+// makes any edit on either side red.
+var limitsMappedClauses = map[string]string{
+	"Principle 3, exception (2) there: the model commands bound their model input and say so in a truncated note — extract-relevant (each input read in chunks that each fit one 30,000-byte prompt; --max-chunks, default 8, bounds the chunks sent, one model call each, counted in model_calls) and extract-links --context (the first 100 links, in a prompt cut at 25,000 bytes). It is an input limit on what the model reads, not output truncation, and the model commands have no --full; fetch's own output cut has a bytes size hint and --full.": "- The model reads a bounded input: `extract-relevant` reads each input in chunks that each fit one 30,000-byte prompt with its context header, and `--max-chunks` (default 8) bounds how many chunks of each input are sent — one model call per chunk, counted in `model_calls`. Content past the bound is not read; the result carries a `truncated` note and a `help[]` step naming a raised `--max-chunks`. `extract-links --context` ranks only the first 100 links in a prompt cut at 25,000 bytes, also with a `truncated` note. These are input limits on what the model reads, not output truncation; the model commands have no `--full`.",
+	"Principle 7: no session-end hook; the tool keeps no session state.": "- `setup` registers Claude Code, Codex and OpenCode; there is no session-end hook, because the tool keeps no session state.",
+}
+
+// limitsUnmappedClauses names the catalog exception clauses deliberately not
+// mapped to a README Limits line: they are setup implementation facts (the
+// Agent-Skill constant, no Codex [features].hooks), not limits a user of the
+// commands hits. They must still appear verbatim in the exception field, so
+// the list cannot silently go stale, and they count as covered text so a new
+// clause cannot hide beside them.
+var limitsUnmappedClauses = []string{
+	"Also under principle 7: the Agent Skill is a hand-written constant that CI checks against the committed SKILL.md rather than a file generated from the home view (which is live state)",
+	"setup writes no Codex [features].hooks = true, because Codex runs hooks by default.",
+}
+
+// TestReadmeLimitsMatchCatalogException defends the README Limits section and
+// the catalog entry's exception field against drifting apart: each mapped
+// clause must appear verbatim in the exception field and its exact whole line
+// in README ## Limits, each deliberately unmapped clause must still appear in
+// the field, and the field may carry no text beyond the preamble, those
+// clauses and the prose glue between them — so adding a catalog exception
+// clause that is neither mapped nor on the unmapped list fails here.
 func TestReadmeLimitsMatchCatalogException(t *testing.T) {
 	limits := readmeSection(t, "Limits")
 	m := regexp.MustCompile(`(?m)^\s*exception: "(.*)"$`).FindStringSubmatch(readRepoFile(t, catalogEntryPath))
 	if m == nil {
 		t.Fatalf("%s has no single-line exception field", catalogEntryPath)
 	}
-	for _, token := range []string{"--max-chunks", "model_calls", "100 links", "25,000", "session-end hook", "--full"} {
-		if !strings.Contains(limits, token) {
-			t.Errorf("README.md ## Limits no longer states %q", token)
+	field := m[1]
+
+	limitLines := strings.Split(limits, "\n")
+	for clause, line := range limitsMappedClauses {
+		if !strings.Contains(field, clause) {
+			t.Errorf("%s's exception field no longer carries the mapped clause verbatim: %q", catalogEntryPath, clause)
 		}
-		if !strings.Contains(m[1], token) {
-			t.Errorf("%s's exception field no longer states %q", catalogEntryPath, token)
+		found := false
+		for _, l := range limitLines {
+			if l == line {
+				found = true
+				break
+			}
 		}
+		if !found {
+			t.Errorf("README.md ## Limits no longer carries the exact line mapped to the clause %q: %q", clause, line)
+		}
+	}
+	for _, clause := range limitsUnmappedClauses {
+		if !strings.Contains(field, clause) {
+			t.Errorf("%s's exception field no longer carries the deliberately unmapped clause verbatim: %q", catalogEntryPath, clause)
+		}
+	}
+
+	// Coverage: strip the preamble and every known clause; whatever text is
+	// left is a clause this guard does not know, which is a failure. Only the
+	// glue that joins the known parts (spaces, commas, one ", and") may remain.
+	rest := field
+	for _, part := range append([]string{limitsExceptionPreamble}, limitsUnmappedClauses...) {
+		rest = strings.Replace(rest, part, "", 1)
+	}
+	for clause := range limitsMappedClauses {
+		rest = strings.Replace(rest, clause, "", 1)
+	}
+	if glue := strings.Trim(rest, " ,"); glue != "" && glue != "and" {
+		t.Errorf("%s's exception field carries text no mapped or unmapped clause covers: %q", catalogEntryPath, strings.TrimSpace(rest))
 	}
 }
