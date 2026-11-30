@@ -70,6 +70,40 @@ func rejoinChunks(t *testing.T, chunks []string) string {
 	return rebuilt
 }
 
+// Defends a cancelled run waiting for a --concurrency slot in the map pass:
+// no chunk prompt is sent, every chunk is named as failed with the cancel,
+// and the empty answers are never read as NONE. Mirrors
+// TestExtractRelevantReduceCancelledWhileWaitingKeepsTheParts: with every
+// slot taken and the context already cancelled, only the ctx.Done() case in
+// mapChunks can run. Dropping its errs[i] = ctx.Err() would report a
+// successful read that found nothing.
+func TestExtractRelevantMapCancelledWhileWaitingFailsEveryChunk(t *testing.T) {
+	saved := relevantCallSlots
+	t.Cleanup(func() { relevantCallSlots = saved })
+	relevantCallSlots = make(chan struct{}, 1)
+	relevantCallSlots <- struct{}{} // every slot is taken
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	doc := paragraphDoc(600) // several chunks
+	chunks := chunksFor(t, doc, "c")
+	if len(chunks) < 2 {
+		t.Fatalf("%d chunks, want several so the plural failure path runs", len(chunks))
+	}
+	// A nil client: any chunk that reached the model would fail differently
+	// than a cancel, so the assertions below catch a sent call too.
+	r := mapChunks(ctx, nil, doc, "c", len(chunks), false)
+	if r.err == nil || !strings.Contains(r.err.Error(), "chunks") || !strings.Contains(r.err.Error(), context.Canceled.Error()) {
+		t.Errorf("err = %v, want it to name the failed chunks and the cancel", r.err)
+	}
+	if len(r.parts) != 0 {
+		t.Errorf("parts = %v, want none: no chunk was sent", r.parts)
+	}
+	if r.read != len(chunks) || r.total != len(chunks) {
+		t.Errorf("read %d of %d, want the full %d chunks counted", r.read, r.total, len(chunks))
+	}
+}
+
 // Defends the chunk budget against drift from the real prompt: the header
 // helper must be byte-for-byte the prefix extractRelevantContent builds, for
 // both the plain context and the directory File: context. If the prompt

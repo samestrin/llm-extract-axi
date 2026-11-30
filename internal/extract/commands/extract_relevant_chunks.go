@@ -52,9 +52,6 @@ func chunkContent(content string, headerBytes int) ([]string, error) {
 	if headerBytes < 0 || headerBytes >= maxRelevantPromptBytes {
 		return nil, fmt.Errorf("prompt header of %d bytes leaves no room for content under the %d-byte prompt cap", headerBytes, maxRelevantPromptBytes)
 	}
-	if content == "" {
-		return nil, nil
-	}
 	size := maxRelevantPromptBytes - headerBytes
 	overlap := min(relevantChunkOverlapBytes, size/4)
 	minFill := size / 2
