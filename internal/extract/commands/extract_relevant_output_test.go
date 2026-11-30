@@ -65,6 +65,12 @@ func wantPromptBytes(t *testing.T, m *schemaModel) int64 {
 // carried data at all, and the answer reached a caller only as a string in
 // extracted_parts. A format that drops data, prints it as a byte array, or
 // counts the wrong calls turns a cell red.
+//
+// Epic 16 T3 deliberately changed the plain cells: the plain rendering
+// (stdout under --plain, and the -o file, which is always the plain
+// rendering) now leads with the one-line cost, model_calls and bytes_sent.
+// The JSON payload after it is unchanged, and the TOON/--json cells below
+// still pin the pre-T3 output: those formats must not change.
 func TestSchemaOutputFormatTable(t *testing.T) {
 	const answer = `{"price":3}`
 	modes := []struct {
@@ -100,6 +106,9 @@ func TestSchemaOutputFormatTable(t *testing.T) {
 				t.Errorf("stderr = %q, want empty", stderr)
 			}
 			wantBytes := wantPromptBytes(t, m)
+			// The plain rendering since epic 16 T3: the cost line, a blank
+			// line, then the JSON payload unchanged.
+			wantPlain := fmt.Sprintf("model_calls: 1, bytes_sent: %d\n\n%s", wantBytes, answer)
 
 			// The payload: stdout, or the -o file.
 			payload := out
@@ -114,9 +123,10 @@ func TestSchemaOutputFormatTable(t *testing.T) {
 			switch mode.name {
 			case "toon", "file-toon":
 				if mode.file {
-					// The file is the plain rendering: the JSON itself.
-					if payload != answer {
-						t.Errorf("file = %q, want the JSON %s", payload, answer)
+					// The file is the plain rendering: the cost line, then
+					// the JSON itself.
+					if payload != wantPlain {
+						t.Errorf("file = %q, want the cost line and the JSON %s", payload, wantPlain)
 					}
 					ack := schemaDoc(t, out, false)
 					if _, ok := ack["data"]; ok {
@@ -203,15 +213,15 @@ func TestSchemaOutputFormatTable(t *testing.T) {
 					t.Errorf("bs = %v, want %d", doc["bs"], wantBytes)
 				}
 			case "plain", "plain-min":
-				if strings.TrimSpace(out) != answer {
-					t.Errorf("--plain stdout = %q, want the JSON %s", out, answer)
+				if out != wantPlain {
+					t.Errorf("--plain stdout = %q, want the cost line and the JSON %s", out, wantPlain)
 				}
-				if !json.Valid([]byte(strings.TrimSpace(out))) {
-					t.Errorf("--plain stdout is not JSON:\n%s", out)
+				if body := out[strings.LastIndex(out, "\n")+1:]; !json.Valid([]byte(body)) {
+					t.Errorf("--plain payload after the cost line is not JSON:\n%s", out)
 				}
 			case "file-plain":
-				if payload != answer {
-					t.Errorf("file = %q, want the JSON %s", payload, answer)
+				if payload != wantPlain {
+					t.Errorf("file = %q, want the cost line and the JSON %s", payload, wantPlain)
 				}
 				if !strings.Contains(out, "Extracted content written to") {
 					t.Errorf("stdout does not say where the content went:\n%s", out)

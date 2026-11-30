@@ -72,13 +72,16 @@ type ExtractRelevantResult struct {
 	M         string `json:"m,omitempty"`
 	BytesSent *int64 `json:"bytes_sent,omitempty"`
 	BS        *int64 `json:"bs,omitempty"`
-	// ModelCalls counts the model requests sent, one per chunk read plus any
-	// reduce, failed calls and retries included; BytesSent is the sum of their
-	// prompts.
+	// ModelCalls counts the model requests sent: one per chunk read, one
+	// reduce per multi-chunk input whose parts fit one prompt, and each
+	// --schema retry, failed calls and retries included. A request refused
+	// with 400 for response_format never reached the model and is not
+	// counted. BytesSent is the sum of the counted prompts.
 	ModelCalls *int64 `json:"model_calls,omitempty"`
 	MC         *int64 `json:"mc,omitempty"`
-	// Truncated says the model read a cut-down input: a prompt longer than
-	// maxRelevantPromptBytes is cut, and the content past the cut is unread.
+	// Truncated says the model did not read the whole input: chunks past
+	// --max-chunks were not sent, so the content past that bound is unread.
+	// No prompt is cut; maxRelevantPromptBytes sizes each chunk instead.
 	Truncated string `json:"truncated,omitempty"`
 	Tr        string `json:"tr,omitempty"`
 	// Skipped counts, by reason, the files a directory run did not read, so a
@@ -174,10 +177,13 @@ Supports:
 
 Large inputs are read in chunks: each chunk plus the context header fits
 one 30,000-byte prompt, and --max-chunks (default 8) bounds how many
-chunks of each input are sent, one model call per chunk. Chunks past the
-bound are not read; the result says so in a truncated note, and
-model_calls counts the requests sent, failed ones and retries included. Raise --max-chunks to
-read more of a large input; each extra chunk costs one more model call.
+chunks of each input are sent, one model call per chunk. One reduce call
+per multi-chunk input then merges its parts, unless they exceed one
+prompt; a skipped reduce is named in the result. Chunks past the bound
+are not read; the result says so in a truncated note, and model_calls
+counts the requests sent, failed ones and retries included. Raise
+--max-chunks to read more of a large input; each extra chunk costs one
+more model call.
 
 --schema asks for one JSON value that follows a JSON Schema instead of
 passages. The value is the schema itself when, trimmed, it starts with {,
@@ -227,10 +233,10 @@ API Configuration:
 	// No default: "." sent whatever directory the caller stood in to a model.
 	cmd.Flags().StringVar(&extractRelevantPath, "path", "", "File, directory or URL to process (required)")
 	cmd.Flags().StringVar(&extractRelevantContext, "context", "", "Context describing what content to extract (required)")
-	cmd.Flags().IntVar(&extractRelevantConcurrency, "concurrency", 2, "Number of concurrent API calls for directory processing")
+	cmd.Flags().IntVar(&extractRelevantConcurrency, "concurrency", 2, "Bounds concurrent model calls in one run; a directory's files and chunks share the bound")
 	cmd.Flags().StringVarP(&extractRelevantOutput, "output", "o", "", "Output file (default: stdout)")
 	cmd.Flags().IntVar(&extractRelevantTimeout, "timeout", 60, "API call timeout in seconds")
-	cmd.Flags().IntVar(&extractRelevantMaxChunks, "max-chunks", 8, "Most chunks of each input sent to the model, one call each")
+	cmd.Flags().IntVar(&extractRelevantMaxChunks, "max-chunks", 8, "Most chunks of each input sent to the model, one call each, plus one reduce call per multi-chunk input")
 	cmd.Flags().StringVar(&extractRelevantSchema, "schema", "", "JSON Schema the answer must follow: inline JSON (starts with {) or a file path; not with a directory --path")
 	cmd.Flags().BoolVar(&extractRelevantJSON, "json", false, "Output as JSON")
 	cmd.Flags().BoolVar(&extractRelevantMinimal, "min", false, "Output in minimal/token-optimized format")
@@ -1117,6 +1123,9 @@ func outputExtractResult(cmd *cobra.Command, result ExtractRelevantResult) error
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Extracted content written to: %s\n", extractRelevantOutput)
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Files processed: %d/%d\n", result.ProcessedFiles, result.TotalFiles)
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Processing time: %.2fs\n", result.ProcessingTimeS)
+		if cost := costLine(result); cost != "" {
+			_, _ = fmt.Fprintln(cmd.OutOrStdout(), cost)
+		}
 		if result.Truncated != "" {
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Truncated: %s\n", result.Truncated)
 		}
@@ -1157,9 +1166,20 @@ func extractRelevantHelp(result ExtractRelevantResult) []string {
 	return help
 }
 
+// costLine renders the run's model cost as one line for the text output,
+// stdout and -o alike, or "" when no model call was made, so a run that never
+// reached a model claims no cost.
+func costLine(result ExtractRelevantResult) string {
+	if result.ModelCalls == nil || result.BytesSent == nil {
+		return ""
+	}
+	return fmt.Sprintf("model_calls: %d, bytes_sent: %d", *result.ModelCalls, *result.BytesSent)
+}
+
 // plainExtractResult renders the text output for stdout and -o alike. An error
-// and a truncation note lead, and any extraction kept from a partial directory
-// run follows them, so text mode loses nothing --json carries.
+// and a truncation note lead, the cost line follows them, and any extraction
+// kept from a partial directory run comes last, so text mode loses nothing
+// --json carries.
 func plainExtractResult(result ExtractRelevantResult) string {
 	parts := strings.Join(result.ExtractedParts, "\n\n---\n\n")
 	// Under --schema the payload is the one validated JSON value: print the
@@ -1189,6 +1209,9 @@ func plainExtractResult(result ExtractRelevantResult) string {
 	if result.Message != "" && result.Message != noRelevantMessage {
 		lead += "NOTE: " + result.Message + "\n"
 	}
+	if cost := costLine(result); cost != "" {
+		lead += cost + "\n"
+	}
 	switch {
 	case lead != "" && parts != "":
 		return lead + "\n" + parts
@@ -1201,7 +1224,7 @@ func plainExtractResult(result ExtractRelevantResult) string {
 	}
 }
 
-// skippedSummary renders the skip counts as "2 dotfile, 1 too_large", in
+// skippedSummary renders the skip counts as "2 dotfile, 1 not_text", in
 // reason order.
 func skippedSummary(skipped map[string]int) string {
 	reasons := make([]string, 0, len(skipped))
