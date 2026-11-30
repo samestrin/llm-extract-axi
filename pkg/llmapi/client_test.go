@@ -3,6 +3,7 @@ package llmapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -78,6 +79,33 @@ func TestLLMClient_Complete_APIError(t *testing.T) {
 	if err == nil {
 		t.Error("expected error for 401 response")
 	}
+}
+
+// Defends the API error text: newAPIError returns the populated *APIError
+// itself, so Error() names the status and message exactly once (not doubled
+// as a fmt.Errorf wrap around an APIError whose Error() repeated them), and
+// errors.As still finds the *APIError for the retry logic.
+func TestNewAPIErrorIsSingleAndAsable(t *testing.T) {
+	t.Run("message", func(t *testing.T) {
+		err := newAPIError(http.StatusUnauthorized, []byte(`{"error":{"message":"bad key"}}`))
+		if got := err.Error(); got != "API error (401): bad key" {
+			t.Errorf("Error() = %q, want the exact single message", got)
+		}
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized || apiErr.ErrorInfo.Message != "bad key" {
+			t.Errorf("errors.As did not find the *APIError: %+v", apiErr)
+		}
+	})
+	t.Run("no message", func(t *testing.T) {
+		err := newAPIError(http.StatusInternalServerError, []byte("not json"))
+		if got := err.Error(); got != "API error (500): status 500" {
+			t.Errorf("Error() = %q, want the status fallback", got)
+		}
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusInternalServerError {
+			t.Errorf("errors.As did not find the *APIError: %+v", apiErr)
+		}
+	})
 }
 
 func TestLLMClient_Complete_Timeout(t *testing.T) {
