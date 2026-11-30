@@ -838,9 +838,9 @@ func processDirectory(cmd *cobra.Command, client *llmapi.LLMClient, dirPath stri
 
 	// Collect the results. A failed file is not dropped silently: whatever it
 	// and the others answered is kept as a partial result and the run fails,
-	// naming the first.
+	// naming every failed file (with its chunk numbers), not just the first.
 	var failed int
-	var firstErr string
+	var failures []string
 	for _, r := range results {
 		relPath, _ := filepath.Rel(dirPath, files[r.Index])
 		if out, ok := r.Output.(dirFileRead); ok {
@@ -855,9 +855,7 @@ func processDirectory(cmd *cobra.Command, client *llmapi.LLMClient, dirPath stri
 			}
 		}
 		if r.Error != nil {
-			if failed == 0 {
-				firstErr = fmt.Sprintf("%s: %v", relPath, r.Error)
-			}
+			failures = append(failures, fmt.Sprintf("%s: %v", relPath, r.Error))
 			failed++
 			continue
 		}
@@ -865,9 +863,26 @@ func processDirectory(cmd *cobra.Command, client *llmapi.LLMClient, dirPath stri
 	}
 
 	if failed > 0 {
-		return fmt.Errorf("%d of %d files failed (first: %s)", failed, len(files), firstErr)
+		return fmt.Errorf("%d of %d files failed: %s", failed, len(files), dirFailureList(failed, failures))
 	}
 	return nil
+}
+
+// dirFailureCap is how many failed files a directory run's error names before
+// it folds the rest into an "and N more" note, so a run that failed hard is
+// not drowned in a list a caller cannot read.
+const dirFailureCap = 5
+
+// dirFailureList renders the failed-file list for a directory run's error: the
+// first dirFailureCap files, each with its error (which already names the
+// chunk numbers that failed), then a note naming how many more failed. The
+// per-file error is the whole cause, kept unwrapped, so a caller sees each
+// file and its chunks.
+func dirFailureList(failed int, failures []string) string {
+	if failed <= dirFailureCap {
+		return strings.Join(failures, "; ")
+	}
+	return strings.Join(failures[:dirFailureCap], "; ") + fmt.Sprintf("; and %d more", failed-dirFailureCap)
 }
 
 // dirFileRead is what a directory run kept of one file: its parts under a

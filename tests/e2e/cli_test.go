@@ -166,7 +166,9 @@ func TestCLIExtractRelevantModelErrorExitsNonZero(t *testing.T) {
 	if err := cmd.Run(); err == nil {
 		t.Fatalf("a model 401 exited 0; stdout=%q", stdout.String())
 	}
-	if !strings.Contains(stdout.String(), "ERROR:") || !strings.Contains(stdout.String(), "401") || stderr.Len() != 0 {
+	// The 401 text appears exactly once: newAPIError returns the *APIError
+	// itself, so Error() renders status and message once, not doubled.
+	if !strings.Contains(stdout.String(), "ERROR:") || strings.Count(stdout.String(), "401") != 1 || stderr.Len() != 0 {
 		t.Errorf("stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
 }
