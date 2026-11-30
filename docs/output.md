@@ -70,7 +70,7 @@ A failed fetch or a failed model call exits non-zero from both `extract-links` a
 A partial result is kept and says it is partial, but the exit is still non-zero:
 
 - When `extract-links --context` ranking fails (for example no API key is set), every unranked heuristic link is printed with the error: an `ERROR: LLM ranking failed: <reason>` line under `--plain`, the `error` field beside the links in TOON and `--json`.
-- When some files in an `extract-relevant` directory run fail, the extractions from the rest are printed and the error reads `<n> of <total> files failed (first: <file>: <reason>)`.
+- When some files in an `extract-relevant` directory run fail, the extractions from the rest are printed and the error reads `<n> of <total> files failed: <file>: <reason>; ...`, naming every failed file with its failed chunk numbers. The list is capped at five files, the rest folded into an `and N more` note.
 
 ## Truncated model input
 

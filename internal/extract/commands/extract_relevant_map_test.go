@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -498,5 +499,85 @@ func TestExtractRelevantMaxChunksBelowOneIsRefused(t *testing.T) {
 	}
 	if n := rec.calls.Load(); n != 0 {
 		t.Errorf("%d model calls for a refused --max-chunks", n)
+	}
+}
+
+// failingDirRecorder stands in for the model endpoint during a directory run
+// where a set of files fails every map call and the rest answer.
+func failingDirRecorder(t *testing.T, failing map[string]bool) {
+	t.Helper()
+	newMapRecorder(t, func(user string) (string, int) {
+		for name := range failing {
+			if strings.Contains(user, "File: "+name) {
+				return "", http.StatusInternalServerError
+			}
+		}
+		return "good part", http.StatusOK
+	})
+}
+
+// Defends the directory error naming every failed file, not just the first:
+// three failing files each name their file and their failed chunks in the one
+// error, in walk order.
+func TestExtractRelevantDirectoryNamesEveryFailedFileAndChunks(t *testing.T) {
+	failingDirRecorder(t, map[string]bool{"a.md": true, "b.md": true, "c.md": true})
+	dir := t.TempDir()
+	doc := paragraphDoc(600) // three chunks
+	writeFiles(t, dir, map[string]string{
+		"good.md": "good body\n",
+		"a.md":    doc,
+		"b.md":    doc,
+		"c.md":    doc,
+	})
+
+	code, out, _ := runCLI(t, "extract-relevant", "--path", dir, "--context", "c", "--json")
+	if code != 1 {
+		t.Fatalf("three failed files exited %d, want 1:\n%s", code, out)
+	}
+	got := decodeExtractResult(t, out)
+	if !strings.Contains(got.Error, "3 of 4 files failed") {
+		t.Errorf("error does not count the failures: %q", got.Error)
+	}
+	// Each failing file is a three-chunk doc that fails every chunk, so its
+	// error names all its chunk numbers.
+	chunks := chunksFor(t, doc, "File: a.md\n\nContext: c")
+	var nums []string
+	for i := 1; i <= len(chunks); i++ {
+		nums = append(nums, strconv.Itoa(i))
+	}
+	chunkErr := fmt.Sprintf("chunks %s of %d failed", strings.Join(nums, ", "), len(chunks))
+	for _, name := range []string{"a.md", "b.md", "c.md"} {
+		if !strings.Contains(got.Error, name+": "+chunkErr) {
+			t.Errorf("error does not name %s and its chunks %q: %q", name, chunkErr, got.Error)
+		}
+	}
+}
+
+// Defends the failed-file list cap: past five files the error names the first
+// five and folds the rest into an "and N more" note.
+func TestExtractRelevantDirectoryFailureListCapsAtFive(t *testing.T) {
+	names := []string{"a.md", "b.md", "c.md", "d.md", "e.md", "f.md", "g.md"}
+	failing := map[string]bool{}
+	for _, n := range names {
+		failing[n] = true
+	}
+	failingDirRecorder(t, failing)
+	dir := t.TempDir()
+	files := map[string]string{"good.md": "good body\n"}
+	for _, n := range names {
+		files[n] = paragraphDoc(600)
+	}
+	writeFiles(t, dir, files)
+
+	code, out, _ := runCLI(t, "extract-relevant", "--path", dir, "--context", "c", "--json")
+	if code != 1 {
+		t.Fatalf("seven failed files exited %d, want 1:\n%s", code, out)
+	}
+	got := decodeExtractResult(t, out)
+	if !strings.Contains(got.Error, "7 of 8 files failed") {
+		t.Errorf("error does not count the failures: %q", got.Error)
+	}
+	if !strings.Contains(got.Error, "and 2 more") {
+		t.Errorf("error does not note the files past the cap: %q", got.Error)
 	}
 }

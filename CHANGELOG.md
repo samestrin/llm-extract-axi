@@ -40,6 +40,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `extract-relevant --path` naming a FIFO or a device (`/dev/zero`, or a link to one) is an error instead of a run that hung or read without end; a named file is read only as far as the model's input bound (`--max-chunks` chunks, one call each).
 - `extract-relevant -o` and `fetch --output` refuse (exit 2) a path that exists and is not a regular file: a FIFO blocked the run before it started. `/dev/null` is refused too.
 - README "Limits" says a hard link inside `--path` to a file outside it is read: no path check can tell it from the file's own name.
+- A failed `extract-relevant` directory run names every failed file, each with its failed chunk numbers, in `error`, TOON and `--json` -- not only the first. The list is capped at five files, the rest folded into an "and N more" note, so a run that failed hard still reads as one line.
+- A model error is printed once: `newAPIError` returned a `fmt.Errorf` wrapper around the `*APIError` whose own `Error()` repeated the status and message, so `ERROR: API error (401): bad key` was doubled. It now returns the populated `*APIError` itself, which `Error()` renders once and `errors.As` still finds for the retry decision.
 
 ## [2.1.1] - 2026-11-23
 
