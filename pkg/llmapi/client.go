@@ -277,14 +277,19 @@ func (c *LLMClient) doRequest(ctx context.Context, req ChatRequest) (string, err
 	return chatResp.Choices[0].Message.Content, nil
 }
 
-// newAPIError builds the wrapped error for a non-200 response body.
+// newAPIError builds the error for a non-200 response body. It returns the
+// populated *APIError itself, not a fmt.Errorf wrap around it: wrapping
+// doubled the text, because %w renders the APIError's own Error() (which
+// already carries the status and message) after the outer message that repeats
+// them. Returning the pointer keeps errors.As finding the *APIError while
+// Error() renders the status and message exactly once.
 func newAPIError(statusCode int, body []byte) error {
 	apiErr := &APIError{StatusCode: statusCode}
 	if json.Unmarshal(body, apiErr) == nil && apiErr.ErrorInfo.Message != "" {
-		return fmt.Errorf("API error (%d): %s: %w", statusCode, apiErr.ErrorInfo.Message, apiErr)
+		return apiErr
 	}
 	apiErr.ErrorInfo.Message = fmt.Sprintf("status %d", statusCode)
-	return fmt.Errorf("API error: status %d: %w", statusCode, apiErr)
+	return apiErr
 }
 
 // Error implements the error interface for APIError.
