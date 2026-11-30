@@ -63,7 +63,8 @@ const schemaFeedbackCut = " [cut]"
 
 // invalidOutputError is an answer that still broke --schema after the retry.
 // output is the raw answer, for the result's invalid_output.
-// merged says it is the chunks' answers merged, each of which validated.
+// merged says it is the chunks' answers merged, each validated against its
+// per-chunk schema (the relaxed schema on a multi-chunk input).
 type invalidOutputError struct {
 	output, problem string
 	merged          bool
@@ -116,15 +117,63 @@ func stripAnswerFence(answer string) string {
 	return strings.TrimSpace(strings.Join(lines[1:len(lines)-1], "\n"))
 }
 
-// answerProblem returns why answer does not validate against the run's
-// schema, or "" when it does. An answer that is not one JSON value, NONE and
-// an empty answer included, does not validate.
+// resolveRelaxedSchema prepares the per-chunk validator: every required rule
+// is dropped, recursively, while all other constraints stay enforced. The
+// merged answer is still validated against relevantResolved.
+func resolveRelaxedSchema(schema json.RawMessage) (*jsonschema.Resolved, error) {
+	var value any
+	if err := json.Unmarshal(schema, &value); err != nil {
+		return nil, err
+	}
+	dropSchemaRequired(value)
+	relaxed, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	return resolveSchema(relaxed)
+}
+
+// dropSchemaRequired walks schemas, not arbitrary objects: a property named
+// "required" is a schema, while required-looking data under enum, const,
+// default or examples is not.
+func dropSchemaRequired(v any) {
+	switch v := v.(type) {
+	case []any:
+		for _, item := range v {
+			dropSchemaRequired(item)
+		}
+	case map[string]any:
+		delete(v, "required")
+		for key, val := range v {
+			switch key {
+			case "enum", "const", "default", "examples":
+			case "properties", "patternProperties", "$defs", "definitions", "dependentSchemas":
+				if named, ok := val.(map[string]any); ok {
+					for _, schema := range named {
+						dropSchemaRequired(schema)
+					}
+				}
+			default:
+				dropSchemaRequired(val)
+			}
+		}
+	}
+}
+
+// answerProblem returns why answer does not validate against the run's real
+// schema, or "" when it does.
 func answerProblem(answer string) string {
+	return answerProblemAgainst(answer, relevantResolved)
+}
+
+// answerProblemAgainst validates against resolved. An answer that is not one
+// JSON value, NONE and an empty answer included, does not validate.
+func answerProblemAgainst(answer string, resolved *jsonschema.Resolved) string {
 	var v any
 	if err := json.Unmarshal([]byte(answer), &v); err != nil {
 		return fmt.Sprintf("the answer is not JSON: %v", err)
 	}
-	if err := relevantResolved.Validate(v); err != nil {
+	if err := resolved.Validate(v); err != nil {
 		return err.Error()
 	}
 	return ""
@@ -145,13 +194,13 @@ func schemaFeedback(problem string) string {
 // An invalid answer is asked for once more, the validation errors added to
 // the prompt; an answer invalid again is an invalidOutputError, never
 // returned as data. Each call is counted in model_calls.
-func sendSchemaPrompt(ctx context.Context, client *llmapi.LLMClient, systemPrompt, userPrompt string, timeout int) (string, error) {
+func sendSchemaPrompt(ctx context.Context, client *llmapi.LLMClient, systemPrompt, userPrompt string, timeout int, resolved *jsonschema.Resolved) (string, error) {
 	answer, err := sendRelevantPrompt(ctx, client, systemPrompt, userPrompt, timeout, relevantFormat())
 	if err != nil {
 		return "", err
 	}
 	answer = stripAnswerFence(answer)
-	problem := answerProblem(answer)
+	problem := answerProblemAgainst(answer, resolved)
 	if problem == "" {
 		return answer, nil
 	}
@@ -160,7 +209,7 @@ func sendSchemaPrompt(ctx context.Context, client *llmapi.LLMClient, systemPromp
 		return "", fmt.Errorf("the retry after an answer that did not validate against --schema failed: %w", err)
 	}
 	answer = stripAnswerFence(answer)
-	if problem := answerProblem(answer); problem != "" {
+	if problem := answerProblemAgainst(answer, resolved); problem != "" {
 		return "", &invalidOutputError{output: answer, problem: problem}
 	}
 	return answer, nil

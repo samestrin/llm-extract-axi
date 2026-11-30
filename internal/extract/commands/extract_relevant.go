@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/PuerkitoBio/goquery"
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/spf13/cobra"
 
 	"github.com/samestrin/llm-extract-axi/v2/internal/support/fetch"
@@ -924,6 +925,12 @@ func runDeadline(timeout, files, maxChunks int) time.Duration {
 // caller passes a non-nil context: cobra defaults cmd.Context() to
 // context.Background() on Execute, and processDirectory derives a child.
 func extractRelevantContent(ctx context.Context, client *llmapi.LLMClient, content, contextText string, timeout int) (string, error) {
+	return extractRelevantContentAgainst(ctx, client, content, contextText, timeout, relevantResolved)
+}
+
+// extractRelevantContentAgainst uses resolved for schema validation while the
+// prompt and response_format keep the run's real schema.
+func extractRelevantContentAgainst(ctx context.Context, client *llmapi.LLMClient, content, contextText string, timeout int, resolved *jsonschema.Resolved) (string, error) {
 	systemPrompt := `You are a content extraction assistant. Your task is to extract only the parts of the provided content that are relevant to the given context.
 
 Rules:
@@ -944,7 +951,7 @@ Rules:
 	llmPrompts.Add(1)
 
 	if relevantSchema != nil {
-		return sendSchemaPrompt(ctx, client, systemPrompt, userPrompt, timeout)
+		return sendSchemaPrompt(ctx, client, systemPrompt, userPrompt, timeout, resolved)
 	}
 	return sendRelevantPrompt(ctx, client, systemPrompt, userPrompt, timeout, nil)
 }

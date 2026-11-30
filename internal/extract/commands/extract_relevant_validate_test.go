@@ -439,8 +439,10 @@ func TestSchemaChunksStillFailAnIncompleteMerge(t *testing.T) {
 	if got.InvalidOutput != `{}` || !strings.Contains(got.Error, "merged answer") {
 		t.Errorf("error = %q, invalid_output = %q; want the merged empty object to fail", got.Error, got.InvalidOutput)
 	}
-	if len(got.ExtractedParts) != 0 {
-		t.Errorf("extracted_parts = %q: an incomplete merge was returned as data", got.ExtractedParts)
+	// A failed merge keeps the chunks' own valid answers as partial output;
+	// the invalid merged object belongs only in invalid_output.
+	if len(got.ExtractedParts) != 2 || got.ExtractedParts[0] != `{}` || got.ExtractedParts[1] != `{}` {
+		t.Errorf("extracted_parts = %q, want the two chunk answers kept as partial output", got.ExtractedParts)
 	}
 }
 
@@ -448,18 +450,32 @@ func TestSchemaChunksStillFailAnIncompleteMerge(t *testing.T) {
 // in one chunk, so a missing required field still gets its one retry and fails
 // when the retry also omits it.
 func TestSchemaOneChunkKeepsRequiredAndItsRetry(t *testing.T) {
-	m := newSchemaModel(t, `{}`)
-	file := writeTemp(t, "page.txt", "There is no price here.")
+	for _, tc := range []struct {
+		name string
+		doc  string
+		args []string
+	}{
+		{name: "whole input", doc: "There is no price here."},
+		// A capped read has no multi-chunk merge to apply the real schema
+		// later, so its one answer must not use the relaxed validator.
+		{name: "capped read of a larger input", doc: paragraphDoc(400), args: []string{"--max-chunks", "1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newSchemaModel(t, `{}`)
+			file := writeTemp(t, "page.txt", tc.doc)
 
-	code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "price", "--schema", priceSchema, "--json")
-	if code != 1 {
-		t.Fatalf("exit %d, want 1:\n%s", code, out)
-	}
-	if n := len(m.sent()); n != 2 {
-		t.Fatalf("%d requests, want the original call and one retry", n)
-	}
-	got := schemaRunResult(t, out)
-	if got.InvalidOutput != `{}` || strings.Contains(got.Error, "merged answer") {
-		t.Errorf("error = %q, invalid_output = %q; want a one-chunk validation failure", got.Error, got.InvalidOutput)
+			args := append([]string{"extract-relevant", "--path", file, "--context", "price", "--schema", priceSchema, "--json"}, tc.args...)
+			code, out, _ := runCLI(t, args...)
+			if code != 1 {
+				t.Fatalf("exit %d, want 1:\n%s", code, out)
+			}
+			if n := len(m.sent()); n != 2 {
+				t.Fatalf("%d requests, want the original call and one retry", n)
+			}
+			got := schemaRunResult(t, out)
+			if got.InvalidOutput != `{}` || strings.Contains(got.Error, "merged answer") {
+				t.Errorf("error = %q, invalid_output = %q; want a one-chunk validation failure", got.Error, got.InvalidOutput)
+			}
+		})
 	}
 }
