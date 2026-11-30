@@ -98,6 +98,20 @@ func TestSchemaMergeComparesLargeNumbersExactly(t *testing.T) {
 	}
 }
 
+// Defends the boundary duplicate: the chunks of a chunked input overlap by
+// ~200 bytes, so an array item at the boundary can be extracted by both
+// chunks, and the merge keeps both — `["a"]` then `["a","b"]` joins to
+// `["a","a","b"]`. The merge has no source offsets, so it cannot tell an
+// overlap duplicate from a genuine repeat; dropping it would silently lose a
+// real repeat, which is why keeping it is the documented behaviour.
+func TestSchemaMergeKeepsTheOverlapDuplicate(t *testing.T) {
+	merged, conflicts := mergeOf(t, `["a"]`, `["a","b"]`)
+	assertMerged(t, merged, `["a","a","b"]`)
+	if len(conflicts) != 0 {
+		t.Errorf("conflicts = %+v, want none: a joined array is not a conflict", conflicts)
+	}
+}
+
 // Defends a property whose chunks disagree on kind: an array beside a
 // scalar cannot be joined, so the first non-null is kept and the other is a
 // conflict, not a concatenation of unlike values.
