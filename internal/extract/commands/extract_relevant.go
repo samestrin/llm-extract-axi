@@ -897,12 +897,18 @@ type dirFileRead struct {
 	text, note, reduceNote string
 }
 
-// runDeadline allows timeout seconds for each of up to files x maxChunks
-// calls, saturating instead of overflowing on a huge --max-chunks.
+// runDeadline allows timeout seconds for each of up to files x (maxChunks+1)
+// calls — maxChunks map calls and one reduce call per file — saturating instead
+// of overflowing on a huge --max-chunks. The reduce call is the +1: without it
+// the deadline could fire during a file's reduce and fail a file whose map
+// parts were kept.
 func runDeadline(timeout, files, maxChunks int) time.Duration {
 	limit := time.Duration(math.MaxInt64)
 	d := time.Duration(timeout) * time.Second
-	for _, n := range []int{files, maxChunks} {
+	for _, n := range []int{files, maxChunks + 1} {
+		// When --max-chunks saturates an int, maxChunks+1 wraps to MinInt64
+		// and limit/time.Duration(n) truncates to 0, so d > 0 holds and the
+		// saturated limit is returned below.
 		if d > limit/time.Duration(n) {
 			return limit
 		}

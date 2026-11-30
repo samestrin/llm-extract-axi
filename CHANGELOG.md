@@ -30,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- `extract-relevant` on a directory sized the whole-run deadline for `files x --max-chunks` calls, one `--timeout` each, but a file makes up to `--max-chunks` map calls and one reduce, so a run whose files each made their full `--max-chunks` map calls could fire the deadline during a file's reduce and fail it even though its map parts were kept. The deadline now budgets `files x (maxChunks+1)` calls.
 - `--json --min` printed a raw-JSON field as an array of byte numbers (`"kept": [51]` for the value `3`), corrupting the `kept` and `others` values of `extract-relevant --schema` `conflicts`. Raw JSON now passes through the minimal renderer verbatim, its own keys never abbreviated; the new `data` field is carried the same way.
 - `fetch --format markdown` on a page whose main content converts to no Markdown text (a video embed, for example, whose fallback text counts as main content but whose player is removed whole) exits 1 with `no main content` and a `help[]` step, instead of exiting 0 with an empty body. A page with nothing to show is a failure, never a silent empty success.
 - `fetch --full` with `--output` is a usage error (exit 2) naming both flags, before the request: `--output` saves the whole body and leaves `body` out of the envelope, so `--full` was silently ignored. The MCP `fetch` tool's `full` and `output` descriptions say so.
