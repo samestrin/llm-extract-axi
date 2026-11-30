@@ -250,8 +250,10 @@ func TestChunkBoundsSaturate(t *testing.T) {
 	if got := chunkReadLimit(math.MaxInt); got != math.MaxInt64-1 {
 		t.Errorf("chunkReadLimit(MaxInt) = %d, want it saturated", got)
 	}
-	if got := runDeadline(60, 2, 8); got != 16*time.Minute {
-		t.Errorf("runDeadline(60, 2, 8) = %v, want 16m", got)
+	// Two files of up to eight chunks make eight map calls and one reduce
+	// call each: 2 x (8+1) timeouts.
+	if got := runDeadline(60, 2, 8); got != 18*time.Minute {
+		t.Errorf("runDeadline(60, 2, 8) = %v, want 18m", got)
 	}
 	if got := runDeadline(60, 2, math.MaxInt); got != time.Duration(math.MaxInt64) {
 		t.Errorf("runDeadline with a huge --max-chunks = %v, want it saturated", got)

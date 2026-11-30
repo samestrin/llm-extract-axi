@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // isReducePrompt reports whether a user prompt the fake model received is the
@@ -322,6 +323,44 @@ func TestExtractRelevantReduceAnsweringNoneKeepsTheParts(t *testing.T) {
 	}
 	if !strings.Contains(got.Message, "unreduced") || got.Message == noRelevantMessage {
 		t.Errorf("message = %q, want it to say the parts are unreduced", got.Message)
+	}
+}
+
+// Defends the whole-run deadline budgeting a --timeout for every call: a
+// directory run sizes its deadline from files x (maxChunks+1), because a file
+// is read in up to --max-chunks map calls and one reduce. Under --concurrency 1
+// each call is serial, so a slow model whose two map calls take most of a
+// --timeout leaves the reduce an extra call that the old files x max-chunks
+// deadline did not budget; the reduce finished only when the deadline made
+// room for it, and the map parts are kept either way.
+func TestExtractRelevantSlowReduceFinishesWithinTheRunDeadline(t *testing.T) {
+	doc := paragraphDoc(400) // two chunks
+	rec := newMapRecorder(t, func(user string) (string, int) {
+		if strings.HasPrefix(user, relevantReduceHeader("File: doc.md\n\nContext: c")) {
+			time.Sleep(1500 * time.Millisecond)
+			return "MERGED", http.StatusOK
+		}
+		time.Sleep(1400 * time.Millisecond)
+		return "a part", http.StatusOK
+	})
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"doc.md": doc})
+
+	// --concurrency 1 serializes the two map calls and the reduce, so the run
+	// needs one --timeout per call: two map calls fill the old files x
+	// max-chunks budget and the reduce is the extra call the deadline must
+	// leave room for.
+	code, out := runCLIWithin(t, 30*time.Second,
+		"extract-relevant", "--path", dir, "--context", "c", "--timeout", "2", "--max-chunks", "2", "--concurrency", "1", "--json")
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	got := decodeExtractResult(t, out)
+	if len(got.ExtractedParts) != 1 || !strings.Contains(got.ExtractedParts[0], "MERGED") {
+		t.Errorf("parts = %v, want the one merged answer: the reduce was cut off by the run deadline", got.ExtractedParts)
+	}
+	if rec.calls.Load() != 3 {
+		t.Errorf("%d model calls, want the two map calls and the reduce", rec.calls.Load())
 	}
 }
 
