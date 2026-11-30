@@ -886,10 +886,10 @@ func runDeadline(timeout, files, maxChunks int) time.Duration {
 	limit := time.Duration(math.MaxInt64)
 	d := time.Duration(timeout) * time.Second
 	for _, n := range []int{files, maxChunks + 1} {
-		// maxChunks+1 wraps negative when maxChunks saturates an int, and
-		// the n <= 0 guard returns the saturated limit, which is the right
-		// answer for a budget that cannot overflow a caller.
-		if n <= 0 || d > limit/time.Duration(n) {
+		// When --max-chunks saturates an int, maxChunks+1 wraps to MinInt64
+		// and limit/time.Duration(n) truncates to 0, so d > 0 holds and the
+		// saturated limit is returned below.
+		if d > limit/time.Duration(n) {
 			return limit
 		}
 		d *= time.Duration(n)
