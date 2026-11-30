@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -517,5 +518,58 @@ func TestDocsDescribeSchema(t *testing.T) {
 		if !strings.Contains(help.String(), want) {
 			t.Errorf("extract-relevant --help does not name %s, so a caller cannot learn the flag from it", want)
 		}
+	}
+}
+
+// TestDocsDescribePlainCostDirectoryFailuresAndRunDeadline defends epic 16
+// T5: docs/output.md describes the plain cost line, the directory failure
+// list and its five-file cap, and the whole-run deadline, and each statement
+// matches the merged code. The probes run first, so the doc fails only while
+// the code holds the contract stated.
+func TestDocsDescribePlainCostDirectoryFailuresAndRunDeadline(t *testing.T) {
+	m := newSchemaModel(t, "the passage")
+	file := writeTemp(t, "page.txt", "a document")
+	code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "x", "--plain")
+	wantCost := fmt.Sprintf("model_calls: 1, bytes_sent: %d", wantPromptBytes(t, m))
+	if code != 0 || !hasLine(out, wantCost) {
+		t.Fatalf("--plain does not print the cost line %q; the probe, not the docs, is wrong (exit %d):\n%s", wantCost, code, out)
+	}
+
+	names := []string{"a.md", "b.md", "c.md", "d.md", "e.md", "f.md", "g.md"}
+	failing := map[string]bool{}
+	for _, n := range names {
+		failing[n] = true
+	}
+	failingDirRecorder(t, failing)
+	dir := t.TempDir()
+	files := map[string]string{"good.md": "good body\n"}
+	for _, n := range names {
+		files[n] = paragraphDoc(600)
+	}
+	writeFiles(t, dir, files)
+	code, out, _ = runCLI(t, "extract-relevant", "--path", dir, "--context", "c", "--json")
+	got := decodeExtractResult(t, out)
+	if code != 1 || !strings.Contains(got.Error, "7 of 8 files failed") || !strings.Contains(got.Error, "and 2 more") {
+		t.Fatalf("a directory run past five failed files does not cap the list with an 'and N more' note; the probe, not the docs, is wrong (exit %d): %q", code, got.Error)
+	}
+
+	if got := runDeadline(60, 2, 8); got != 18*time.Minute {
+		t.Fatalf("runDeadline(60, 2, 8) = %v, want one --timeout per map and reduce call; the probe, not the docs, is wrong", got)
+	}
+
+	docs := readRepoFile(t, "docs/output.md")
+	for _, want := range []string{
+		"model_calls: <n>, bytes_sent: <n>",
+		"capped at five files",
+		"and N more",
+		"files x (--max-chunks + 1)",
+		"whole-run deadline",
+	} {
+		if !strings.Contains(docs, want) {
+			t.Errorf("docs/output.md does not name %q, so a reader cannot learn what the code reports", want)
+		}
+	}
+	if strings.Contains(docs, "three-line summary") {
+		t.Error("docs/output.md still calls the -o --plain summary three lines, but it prints the cost line too")
 	}
 }
