@@ -381,3 +381,85 @@ func TestSchemaChunkInvalidTwiceFailsTheRun(t *testing.T) {
 		t.Errorf("model_calls = %v, want %d", got.ModelCalls, len(m.sent()))
 	}
 }
+
+// Defends chunked extraction of a required field: chunk 1 has no price and
+// chunk 2 has it. The required rule is nested under allOf, so only recursive
+// relaxation lets chunk 1 through; the real schema still governs the prompts
+// and the merged answer. Exactly two calls are needed, with no chunk retry.
+func TestSchemaChunksRelaxRequiredRecursivelyAndMergeTheField(t *testing.T) {
+	schema := `{"allOf":[{"type":"object","properties":{"price":{"type":"number"}},"required":["price"]}]}`
+	m := newSchemaModel(t, "")
+	m.respond = chunkAnswer(`{}`, `{"price":3}`)
+	doc := paragraphDoc(400)
+	file := writeTemp(t, "big.txt", doc)
+	chunks, err := chunkContent(doc, len(relevantPromptHeader("price"))+schemaFeedbackBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chunks) != 2 {
+		t.Fatalf("%d chunks, want the fake run to have exactly 2", len(chunks))
+	}
+
+	code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "price", "--schema", schema, "--json")
+	if code != 0 {
+		t.Fatalf("exit %d, want the chunk holding the required field to complete the merge:\n%s", code, out)
+	}
+	sent := m.sent()
+	if len(sent) != 2 {
+		t.Fatalf("%d requests, want one for each of two chunks and no retry", len(sent))
+	}
+	for _, req := range sent {
+		assertSchemaRequest(t, req, schema)
+	}
+	got := schemaRunResult(t, out)
+	if len(got.ExtractedParts) != 1 {
+		t.Fatalf("extracted_parts = %q, want one merged answer", got.ExtractedParts)
+	}
+	assertMerged(t, got.ExtractedParts[0], `{"price":3}`)
+	if got.Error != "" || got.InvalidOutput != "" {
+		t.Errorf("error = %q, invalid_output = %q on a complete merge", got.Error, got.InvalidOutput)
+	}
+}
+
+// Defends the real-schema check after relaxation: when no chunk supplies the
+// required price, the merged empty object fails invalid_output. The chunks do
+// not each retry a field that another chunk could have supplied.
+func TestSchemaChunksStillFailAnIncompleteMerge(t *testing.T) {
+	m := newSchemaModel(t, `{}`)
+	file := writeTemp(t, "big.txt", paragraphDoc(400))
+
+	code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "price", "--schema", priceSchema, "--json")
+	if code != 1 {
+		t.Fatalf("exit %d, want 1 for a merge without the required price:\n%s", code, out)
+	}
+	if n := len(m.sent()); n != 2 {
+		t.Fatalf("%d requests, want one for each chunk and no per-chunk retry", n)
+	}
+	got := schemaRunResult(t, out)
+	if got.InvalidOutput != `{}` || !strings.Contains(got.Error, "merged answer") {
+		t.Errorf("error = %q, invalid_output = %q; want the merged empty object to fail", got.Error, got.InvalidOutput)
+	}
+	if len(got.ExtractedParts) != 0 {
+		t.Errorf("extracted_parts = %q: an incomplete merge was returned as data", got.ExtractedParts)
+	}
+}
+
+// Defends the one-chunk boundary: relaxation never applies to a whole input
+// in one chunk, so a missing required field still gets its one retry and fails
+// when the retry also omits it.
+func TestSchemaOneChunkKeepsRequiredAndItsRetry(t *testing.T) {
+	m := newSchemaModel(t, `{}`)
+	file := writeTemp(t, "page.txt", "There is no price here.")
+
+	code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "price", "--schema", priceSchema, "--json")
+	if code != 1 {
+		t.Fatalf("exit %d, want 1:\n%s", code, out)
+	}
+	if n := len(m.sent()); n != 2 {
+		t.Fatalf("%d requests, want the original call and one retry", n)
+	}
+	got := schemaRunResult(t, out)
+	if got.InvalidOutput != `{}` || strings.Contains(got.Error, "merged answer") {
+		t.Errorf("error = %q, invalid_output = %q; want a one-chunk validation failure", got.Error, got.InvalidOutput)
+	}
+}
