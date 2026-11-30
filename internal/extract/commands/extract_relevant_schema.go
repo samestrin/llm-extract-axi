@@ -47,6 +47,9 @@ var relevantResolved *jsonschema.Resolved
 // draft202012 is the only $schema the validator checks against.
 const draft202012 = "https://json-schema.org/draft/2020-12/schema"
 
+// codeFenceMark opens and closes a Markdown code fence.
+const codeFenceMark = "```"
+
 // relevantSchemaRetryLead opens the feedback the retry adds to the prompt.
 const relevantSchemaRetryLead = "Your previous answer did not validate against the JSON Schema"
 
@@ -84,6 +87,11 @@ func resolveSchema(schema json.RawMessage) (*jsonschema.Resolved, error) {
 	if err := json.Unmarshal(schema, &s); err != nil {
 		return nil, refuse(err)
 	}
+	// A trailing "#" is an equivalent spelling of the draft 2020-12 URI:
+	// the empty fragment names the whole document. It is normalized away
+	// before the check and before Resolve, so a schema spelled that way is
+	// the draft 2020-12 schema, not another draft.
+	s.Schema = strings.TrimSuffix(s.Schema, "#")
 	if s.Schema != "" && s.Schema != draft202012 {
 		return nil, refuse(fmt.Errorf("$schema is %q", s.Schema))
 	}
@@ -92,6 +100,20 @@ func resolveSchema(schema json.RawMessage) (*jsonschema.Resolved, error) {
 		return nil, refuse(err)
 	}
 	return resolved, nil
+}
+
+// stripAnswerFence removes one surrounding code fence from a model
+// answer: the ``` or ```json fence models wrap their JSON in despite the
+// prompt's "no code fences". A fence is removed only when it opens the
+// first line and closes the last, and only one is removed, so an answer
+// that is not fenced JSON is returned unchanged, and the fence stays in
+// what answerProblem reports for an answer that stays invalid.
+func stripAnswerFence(answer string) string {
+	lines := strings.Split(strings.TrimSpace(answer), "\n")
+	if len(lines) < 2 || !strings.HasPrefix(lines[0], codeFenceMark) || strings.TrimSpace(lines[len(lines)-1]) != codeFenceMark {
+		return answer
+	}
+	return strings.TrimSpace(strings.Join(lines[1:len(lines)-1], "\n"))
 }
 
 // answerProblem returns why answer does not validate against the run's
@@ -128,6 +150,7 @@ func sendSchemaPrompt(ctx context.Context, client *llmapi.LLMClient, systemPromp
 	if err != nil {
 		return "", err
 	}
+	answer = stripAnswerFence(answer)
 	problem := answerProblem(answer)
 	if problem == "" {
 		return answer, nil
@@ -136,6 +159,7 @@ func sendSchemaPrompt(ctx context.Context, client *llmapi.LLMClient, systemPromp
 	if err != nil {
 		return "", fmt.Errorf("the retry after an answer that did not validate against --schema failed: %w", err)
 	}
+	answer = stripAnswerFence(answer)
 	if problem := answerProblem(answer); problem != "" {
 		return "", &invalidOutputError{output: answer, problem: problem}
 	}

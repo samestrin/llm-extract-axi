@@ -64,6 +64,86 @@ func TestSchemaValidFirstTryMakesOneCall(t *testing.T) {
 	}
 }
 
+// fencedValid is a valid answer as real models send it: wrapped in a
+// code fence despite the prompt's "no code fences".
+const fencedValid = "```json\n{\"price\": 3}\n```"
+
+// Defends the fence tolerance: a valid answer wrapped in one surrounding
+// code fence is unwrapped before it is validated, so it validates on the
+// first try with one model call, and the unwrapped JSON is what the run
+// returns, never the fence.
+func TestFencedValidAnswerValidatesOnTheFirstTry(t *testing.T) {
+	fenced := []string{
+		fencedValid,
+		"```\n{\"price\": 3}\n```",
+		"```JSON\n{\"price\": 3}\n```",
+		"\n```json\n{\"price\": 3}\n```\n",
+	}
+	for _, answer := range fenced {
+		t.Run(answer, func(t *testing.T) {
+			m := newSchemaModel(t, answer)
+			file := writeTemp(t, "page.txt", "The widget costs 3 dollars.")
+
+			code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "price", "--schema", priceSchema, "--json")
+			if code != 0 {
+				t.Fatalf("exit %d:\n%s", code, out)
+			}
+			if n := len(m.sent()); n != 1 {
+				t.Fatalf("%d requests, want 1: a fenced valid answer is not retried", n)
+			}
+			got := schemaRunResult(t, out)
+			if got.ModelCalls == nil || *got.ModelCalls != 1 {
+				t.Errorf("model_calls = %v, want 1", got.ModelCalls)
+			}
+			if len(got.ExtractedParts) != 1 || got.ExtractedParts[0] != `{"price": 3}` {
+				t.Errorf("extracted_parts = %q, want the answer without its fence", got.ExtractedParts)
+			}
+			if got.InvalidOutput != "" {
+				t.Errorf("invalid_output = %q on a valid answer", got.InvalidOutput)
+			}
+		})
+	}
+}
+
+// Defends "one surrounding fence": the fence is stripped and the answer
+// inside still has to validate. A fence wrapping another fence, or one
+// with no closing line, is left as it is, so those answers stay invalid
+// and fail the run after the one retry, with what the model said in
+// invalid_output.
+func TestFenceStripStillFailsInvalidAnswers(t *testing.T) {
+	cases := []struct {
+		name, answer, wantInvalidOutput string
+	}{
+		// The fence is removed and the price is still a string.
+		{"fenced invalid", "```json\n" + priceInvalid + "\n```", priceInvalid},
+		// One strip leaves the inner fence, which is not JSON.
+		{"fence wrapping a fence", "```\n```json\n{\"price\":3}\n```", "```json\n{\"price\":3}"},
+		// No closing fence line, so nothing is stripped.
+		{"unclosed fence", "```json\n{\"price\":3}", "```json\n{\"price\":3}"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newSchemaModel(t, tc.answer)
+			file := writeTemp(t, "page.txt", "The widget costs 3 dollars.")
+
+			code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "price", "--schema", priceSchema, "--json")
+			if code != 1 {
+				t.Fatalf("exit %d, want 1:\n%s", code, out)
+			}
+			if n := len(m.sent()); n != 2 {
+				t.Fatalf("%d requests, want 2: one retry, no more", n)
+			}
+			got := schemaRunResult(t, out)
+			if got.InvalidOutput != tc.wantInvalidOutput {
+				t.Errorf("invalid_output = %q, want %q", got.InvalidOutput, tc.wantInvalidOutput)
+			}
+			if len(got.ExtractedParts) != 0 {
+				t.Errorf("extracted_parts = %q: an invalid answer was returned as data", got.ExtractedParts)
+			}
+		})
+	}
+}
+
 // Defends the one retry: an answer that breaks the schema is asked for again
 // once, with the validation errors in the prompt, and the valid second answer
 // is what the run returns. Both calls are counted.

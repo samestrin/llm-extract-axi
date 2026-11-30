@@ -86,6 +86,11 @@ func (m *schemaModel) sent() []schemaRequest {
 
 const priceSchema = `{"type":"object","properties":{"price":{"type":"number"}},"required":["price"]}`
 
+// priceSchemaHashed is priceSchema with its $schema spelled the other way:
+// a trailing "#", the empty fragment that names the whole document. It is
+// the same draft 2020-12 URI.
+const priceSchemaHashed = `{"$schema":"https://json-schema.org/draft/2020-12/schema#","type":"object","properties":{"price":{"type":"number"}},"required":["price"]}`
+
 // writeTemp writes content to name in a fresh directory and returns its path.
 func writeTemp(t *testing.T, name, content string) string {
 	t.Helper()
@@ -171,6 +176,32 @@ func TestSchemaInlineSendsResponseFormatAndPromptSchema(t *testing.T) {
 		t.Fatalf("%d requests, want 1", len(sent))
 	}
 	assertSchemaRequest(t, sent[0], priceSchema)
+	got := schemaRunResult(t, out)
+	if len(got.ExtractedParts) != 1 || got.ExtractedParts[0] != `{"price":3}` {
+		t.Errorf("extracted_parts = %q, want the model's JSON", got.ExtractedParts)
+	}
+	if got.ModelCalls == nil || *got.ModelCalls != 1 {
+		t.Errorf("model_calls = %v, want 1", got.ModelCalls)
+	}
+}
+
+// Defends the equivalent spelling: a $schema ending in "#" names the same
+// draft 2020-12 schema (the empty fragment is the whole document), so it is
+// accepted, not refused as another draft, and the schema is sent and the
+// answer validated as with the "#"-less spelling.
+func TestSchemaTrailingHashSpellingIsAccepted(t *testing.T) {
+	m := newSchemaModel(t, `{"price":3}`)
+	file := writeTemp(t, "page.txt", "The widget costs 3 dollars.")
+
+	code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "price", "--schema", priceSchemaHashed, "--json")
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	sent := m.sent()
+	if len(sent) != 1 {
+		t.Fatalf("%d requests, want 1", len(sent))
+	}
+	assertSchemaRequest(t, sent[0], priceSchemaHashed)
 	got := schemaRunResult(t, out)
 	if len(got.ExtractedParts) != 1 || got.ExtractedParts[0] != `{"price":3}` {
 		t.Errorf("extracted_parts = %q, want the model's JSON", got.ExtractedParts)
