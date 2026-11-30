@@ -91,6 +91,26 @@ func TestOutputFileSummaryPrintsTheCostLine(t *testing.T) {
 	}
 }
 
+// TestPlainFailedRunStillShowsTheCost defends the error path of epic 16 T3:
+// a failed model call was still sent and paid for, so the plain error output
+// carries the cost line too, after the ERROR line that must keep leading.
+func TestPlainFailedRunStillShowsTheCost(t *testing.T) {
+	m := newSchemaModel(t, "")
+	m.rejectAll = true
+	file := writeTemp(t, "page.txt", "a document")
+	code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "x", "--plain")
+	if code != 1 {
+		t.Fatalf("exit %d, want 1:\n%s", code, out)
+	}
+	if !strings.HasPrefix(out, "ERROR:") {
+		t.Errorf("the error does not lead the plain output:\n%s", out)
+	}
+	want := fmt.Sprintf("model_calls: 1, bytes_sent: %d", wantPromptBytes(t, m))
+	if !hasLine(out, want) {
+		t.Errorf("a failed plain run hides the cost line %q:\n%s", want, out)
+	}
+}
+
 // TestHelpNamesTheReduceCall defends the help half of epic 16 T3: --help
 // names the one reduce call a multi-chunk input costs, so a caller can budget
 // maxChunks+1 calls per file, and --concurrency says it bounds concurrent
