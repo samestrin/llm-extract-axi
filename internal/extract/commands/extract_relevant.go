@@ -121,15 +121,17 @@ var llmBytesSent atomic.Int64
 
 // llmPrompts and llmPromptsCut count the prompts sent in one run and how many
 // of them were cut to the size limit, so a result built from a cut input says
-// so. Reset with llmBytesSent.
+// so. Only extract-links cuts; extract-relevant chunks every prompt under the
+// cap. Reset with llmBytesSent.
 var llmPrompts, llmPromptsCut atomic.Int64
 
 // llmCalls counts the extract-relevant model calls sent in one run:
 // model_calls. Reset with llmBytesSent.
 var llmCalls atomic.Int64
 
-// maxRelevantPromptBytes is where extract-relevant cuts the prompt it sends
-// the model. Content past the cut is never read.
+// maxRelevantPromptBytes caps every prompt extract-relevant sends the model:
+// chunkContent sizes each chunk so the chunk plus its header fits, and a
+// reduce prompt over it is not sent. No prompt is cut.
 const maxRelevantPromptBytes = 30000
 
 // resetModelUse clears the per-run model counters.
@@ -337,9 +339,6 @@ func runExtractRelevant(cmd *cobra.Command, args []string) error {
 	if len(result.chunkCuts) > 0 {
 		sort.Strings(result.chunkCuts)
 		cuts = append(cuts, fmt.Sprintf("%s; the content past --max-chunks %d was not read (raise --max-chunks to read more)", strings.Join(result.chunkCuts, "; "), extractRelevantMaxChunks))
-	}
-	if cut := llmPromptsCut.Load(); cut > 0 {
-		cuts = append(cuts, fmt.Sprintf("model input cut at %d bytes for %d of %d inputs; the content past the cut was not read", maxRelevantPromptBytes, cut, llmPrompts.Load()))
 	}
 	result.Truncated = strings.Join(cuts, "; ")
 	if result.Error == "" {
@@ -919,13 +918,9 @@ Rules:
 
 	userPrompt := relevantPromptHeader(contextText) + content
 
-	// Truncate content if too long (API limit considerations). The run
-	// reports the cut in its result's truncated field.
+	// chunkContent sized this content so the whole prompt fits
+	// maxRelevantPromptBytes; nothing is cut here.
 	llmPrompts.Add(1)
-	if len(userPrompt) > maxRelevantPromptBytes {
-		userPrompt = cutAtRuneBoundary(userPrompt, maxRelevantPromptBytes) + "\n\n[Content truncated due to length]"
-		llmPromptsCut.Add(1)
-	}
 
 	if relevantSchema != nil {
 		return sendSchemaPrompt(ctx, client, systemPrompt, userPrompt, timeout)
