@@ -282,6 +282,72 @@ func TestSchema400ResendsOnceWithoutResponseFormat(t *testing.T) {
 	}
 }
 
+// Defends the run-wide memory of a 400 to response_format: under serial
+// chunks, the first refusal also sends the validation retry and the next chunk
+// straight to the fallback prompt. Every refused request stays uncounted.
+func TestSchema400IsRememberedAcrossRetryAndChunks(t *testing.T) {
+	m := newSchemaModel(t, "")
+	m.rejectFormat = true
+	plainCalls := 0
+	m.respond = func(req schemaRequest) string {
+		if len(req.ResponseFormat) > 0 {
+			return `{"price":3}`
+		}
+		plainCalls++
+		if plainCalls == 1 {
+			return "not JSON"
+		}
+		return `{"price":3}`
+	}
+	doc := paragraphDoc(400)
+	file := writeTemp(t, "big.txt", doc)
+	chunks, err := chunkContent(doc, len(relevantPromptHeader("price"))+schemaFeedbackBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chunks) != 2 {
+		t.Fatalf("%d chunks, want the fake run to have exactly 2", len(chunks))
+	}
+
+	code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "price", "--schema", priceSchema, "--concurrency", "1", "--json")
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	sent := m.sent()
+	if len(sent) != 4 {
+		t.Fatalf("%d requests, want 4 (one refusal, first fallback, validation retry, second chunk)", len(sent))
+	}
+	formatted := 0
+	for i, req := range sent {
+		if len(req.ResponseFormat) > 0 {
+			formatted++
+			if i != 0 {
+				t.Errorf("request %d sent response_format after the first 400", i+1)
+			}
+			continue
+		}
+		assertSchemaInPrompt(t, req, priceSchema)
+	}
+	if formatted != 1 {
+		t.Errorf("%d requests carried response_format, want exactly 1", formatted)
+	}
+	assertSchemaRequest(t, sent[0], priceSchema)
+	got := schemaRunResult(t, out)
+	if got.ModelCalls == nil || *got.ModelCalls != 3 {
+		t.Errorf("model_calls = %v, want 3: every refused request is uncounted", got.ModelCalls)
+	}
+	var wantBytes int64
+	for _, req := range sent {
+		if len(req.ResponseFormat) == 0 {
+			wantBytes += int64(len(req.message("system")) + len(req.message("user")))
+		}
+	}
+	if got.BytesSent == nil || *got.BytesSent != wantBytes {
+		t.Errorf("bytes_sent = %v, want %d from the fallback prompts only", got.BytesSent, wantBytes)
+	}
+	assertMerged(t, got.ExtractedParts[0], `{"price":3}`)
+}
+
 // Defends "once": a fallback that is refused too is an error, not a loop
 // and not a success, and the fallback is the one call counted.
 func TestSchema400OnFallbackFailsAfterOneResend(t *testing.T) {
