@@ -1196,13 +1196,10 @@ func costLine(result ExtractRelevantResult) string {
 // kept from a partial directory run comes last, so text mode loses nothing
 // --json carries.
 func plainExtractResult(result ExtractRelevantResult) string {
+	// Under --schema the one part is the validated JSON value (it is also
+	// Data), so the join prints it unchanged. The lead lines below still
+	// carry an error, a truncation or a conflict, so text mode hides nothing.
 	parts := strings.Join(result.ExtractedParts, "\n\n---\n\n")
-	// Under --schema the payload is the one validated JSON value: print the
-	// JSON, not passages joined as prose. The lead lines below still carry
-	// an error, a truncation or a conflict, so text mode hides nothing.
-	if result.Data != nil {
-		parts = string(result.Data)
-	}
 	var lead string
 	if result.Error != "" {
 		lead = fmt.Sprintf("ERROR: %s\n", result.Error)
