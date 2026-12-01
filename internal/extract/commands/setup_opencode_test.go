@@ -2,11 +2,15 @@ package commands
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The OpenCode target writes a plugin for the V2 plugin API, documented at
@@ -171,5 +175,116 @@ func TestSetupOpenCodeReportsUnreadablePlugin(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".claude")); err == nil {
 		t.Error(".claude written despite failure")
+	}
+}
+
+// Defends the emitted plugin's behaviour, not just its bytes: one session runs
+// the command once, a new session runs it again, and a failed command becomes
+// an explicit event.system error instead of disappearing from the session.
+func TestOpenCodePluginSessionHook(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("Node.js is required to execute the OpenCode plugin test: %v", err)
+	}
+
+	dir := t.TempDir()
+	command := filepath.Join(dir, "stub-command")
+	stub := `#!/bin/sh
+printf 'call\n' >> "$CALL_LOG"
+if [ -f "$FAIL_FLAG" ]; then
+  printf 'stub stdout\n'
+  printf 'stub stderr\n' >&2
+  exit 17
+fi
+printf 'home view\n'
+`
+	if err := os.WriteFile(command, []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writes, err := planOpenCode(dir, command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(writes) != 1 {
+		t.Fatalf("planOpenCode returned %d writes, want 1", len(writes))
+	}
+	if err := os.MkdirAll(filepath.Dir(writes[0].path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(writes[0].path, writes[0].data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	driver := `import { writeFileSync } from "node:fs"
+import { pathToFileURL } from "node:url"
+
+const { default: plugin } = await import(pathToFileURL(process.argv[2]).href)
+let contextHook
+const ctx = {
+  location: { directory: process.argv[3] },
+  session: { hook: async (name, fn) => {
+    if (name !== "context") throw new Error("unexpected hook " + name)
+    contextHook = fn
+  } },
+}
+await plugin.setup(ctx)
+async function fire(sessionID) {
+  const event = { sessionID, system: [] }
+  await contextHook(event)
+  return event.system
+}
+const first = await fire("session-one")
+const cached = await fire("session-one")
+const missed = await fire("session-two")
+writeFileSync(process.env.FAIL_FLAG, "fail")
+const failed = await fire("session-three")
+console.log(JSON.stringify({ first, cached, missed, failed }))
+`
+	driverPath := filepath.Join(dir, "driver.mjs")
+	if err := os.WriteFile(driverPath, []byte(driver), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	calls := filepath.Join(dir, "calls")
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, node, driverPath, writes[0].path, dir)
+	cmd.Env = append(os.Environ(), "CALL_LOG="+calls, "FAIL_FLAG="+filepath.Join(dir, "fail"))
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("Node.js plugin driver did not finish within 30s:\n%s", out)
+	}
+	if err != nil {
+		t.Fatalf("Node.js plugin driver failed: %v\n%s", err, out)
+	}
+
+	var result struct {
+		First, Cached, Missed, Failed []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out), &result); err != nil {
+		t.Fatalf("decoding Node.js driver output %q: %v", out, err)
+	}
+	for name, system := range map[string][]struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}{"first": result.First, "cached": result.Cached, "missed": result.Missed} {
+		if len(system) != 1 || system[0].Type != "text" || system[0].Text != "home view" {
+			t.Errorf("%s event.system = %+v, want one home-view text entry", name, system)
+		}
+	}
+	if len(result.Failed) != 1 || result.Failed[0].Type != "text" ||
+		!strings.HasPrefix(result.Failed[0].Text, "llm-extract failed at session start: ") ||
+		!strings.Contains(result.Failed[0].Text, "stub stdout") ||
+		!strings.Contains(result.Failed[0].Text, "stub stderr") {
+		t.Errorf("failure event.system = %+v, want the command failure and its output", result.Failed)
+	}
+	log, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(log), "call\n"); got != 3 {
+		t.Errorf("stub command ran %d times, want 3: once for the cached session, once for its cache miss, and once for the failure", got)
 	}
 }
