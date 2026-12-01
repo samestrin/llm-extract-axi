@@ -521,6 +521,41 @@ func TestDocsDescribeSchema(t *testing.T) {
 	}
 }
 
+// TestDocsDescribeRunWideResponseFormatFallback defends the run-wide 400
+// fallback: after the first refusal, later requests omit response_format and
+// the refused request stays uncounted. The live 400-then-retry probe runs
+// first, then fails on either user-facing page that still says every request
+// sends response_format or omits the run-wide and accounting rules.
+func TestDocsDescribeRunWideResponseFormatFallback(t *testing.T) {
+	m := newSchemaModel(t, `{"price":3}`)
+	m.rejectFormat = true
+	file := writeTemp(t, "page.txt", "The widget costs 3 dollars.")
+	code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "price", "--schema", priceSchema, "--json")
+	if code != 0 {
+		t.Fatalf("400-then-fallback schema run exited %d:\n%s", code, out)
+	}
+	sent := m.sent()
+	if len(sent) != 2 || len(sent[0].ResponseFormat) == 0 || len(sent[1].ResponseFormat) != 0 {
+		t.Fatalf("requests do not show one refusal followed by a fallback without response_format; the probe, not the docs, is wrong: %+v", sent)
+	}
+	got := schemaRunResult(t, out)
+	if got.ModelCalls == nil || *got.ModelCalls != 1 {
+		t.Fatalf("model_calls = %v, want 1 with the refused request uncounted; the probe, not the docs, is wrong", got.ModelCalls)
+	}
+
+	for _, path := range []string{"README.md", "docs/output.md"} {
+		s := readRepoFile(t, path)
+		if strings.Contains(s, "Each request sends the schema with `response_format: json_schema`") {
+			t.Errorf("%s still claims every request sends response_format, although the first 400 disables it for the rest of the run", path)
+		}
+		for _, want := range []string{"after the first 400", "validation retry", "later chunks", "not counted", "`model_calls`", "`bytes_sent`"} {
+			if !strings.Contains(s, want) {
+				t.Errorf("%s does not state %q for the run-wide response_format fallback", path, want)
+			}
+		}
+	}
+}
+
 // TestDocsDescribePlainCostDirectoryFailuresAndRunDeadline defends epic 16
 // T5: docs/output.md describes the plain cost line, the directory failure
 // list and its five-file cap, and the whole-run deadline, and each statement
