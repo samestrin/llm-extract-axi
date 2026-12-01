@@ -16,13 +16,19 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
+	"time"
 )
 
 // demoPath is the only path served. The tape's commands name it.
@@ -33,20 +39,57 @@ const demoPath = "/docs-page.html"
 var defaultPage = filepath.Join("benchmarks", "fixtures", "docs-page.html")
 
 func main() {
-	addr := flag.String("addr", "127.0.0.1:8765", "loopback address to listen on")
-	page := flag.String("page", defaultPage, "page to serve at "+demoPath)
-	flag.Parse()
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if err := run(os.Args[1:], os.Stdout, ctx.Done()); err != nil {
+		log.Fatalf("serve-fixture: %v", err)
+	}
+}
 
-	body, err := os.ReadFile(*page)
-	if err != nil {
-		log.Fatalf("serve-fixture: %v", err)
+// run parses the command line and serves until stop is closed, printing the
+// URL to out once the listener is up.
+func run(args []string, out io.Writer, stop <-chan struct{}) error {
+	flags := flag.NewFlagSet("serve-fixture", flag.ContinueOnError)
+	flags.SetOutput(out)
+	addr := flags.String("addr", "127.0.0.1:8765", "loopback address to listen on")
+	page := flags.String("page", defaultPage, "page to serve at "+demoPath)
+	if err := flags.Parse(args); err != nil {
+		return err
 	}
-	listener, err := net.Listen("tcp", *addr)
+	return serve(*addr, *page, stop, func(a net.Addr) {
+		_, _ = fmt.Fprintf(out, "serving %s on http://%s%s\n", *page, a, demoPath)
+	})
+}
+
+// serve reads page, listens on addr and serves the page at demoPath until stop
+// is closed, then returns nil. ready is called with the bound address once the
+// listener is up, so a caller that asked for port 0 learns the port. A missing
+// page or an address that cannot be bound is an error and ready is never called.
+func serve(addr, page string, stop <-chan struct{}, ready func(net.Addr)) error {
+	body, err := os.ReadFile(page)
 	if err != nil {
-		log.Fatalf("serve-fixture: %v", err)
+		return err
 	}
-	fmt.Printf("serving %s on http://%s%s\n", *page, listener.Addr(), demoPath)
-	log.Fatal(http.Serve(listener, handler(body)))
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: handler(body), ReadHeaderTimeout: 10 * time.Second}
+	ready(listener.Addr())
+
+	exited := make(chan struct{})
+	defer close(exited)
+	go func() {
+		select {
+		case <-stop:
+			_ = srv.Close()
+		case <-exited:
+		}
+	}()
+	if err := srv.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
 
 // handler serves page at demoPath and nothing else.
