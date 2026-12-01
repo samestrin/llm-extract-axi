@@ -332,6 +332,9 @@ func TestSchema400IsRememberedAcrossRetryAndChunks(t *testing.T) {
 		t.Errorf("%d requests carried response_format, want exactly 1", formatted)
 	}
 	assertSchemaRequest(t, sent[0], priceSchema)
+	if !strings.Contains(sent[2].message("user"), relevantSchemaRetryLead) {
+		t.Errorf("request 3 is not the validation retry; its prompt lacks the validation feedback")
+	}
 	got := schemaRunResult(t, out)
 	if got.ModelCalls == nil || *got.ModelCalls != 3 {
 		t.Errorf("model_calls = %v, want 3: every refused request is uncounted", got.ModelCalls)
@@ -344,6 +347,9 @@ func TestSchema400IsRememberedAcrossRetryAndChunks(t *testing.T) {
 	}
 	if got.BytesSent == nil || *got.BytesSent != wantBytes {
 		t.Errorf("bytes_sent = %v, want %d from the fallback prompts only", got.BytesSent, wantBytes)
+	}
+	if len(got.ExtractedParts) != 1 {
+		t.Fatalf("extracted_parts = %q, want one merged answer", got.ExtractedParts)
 	}
 	assertMerged(t, got.ExtractedParts[0], `{"price":3}`)
 }

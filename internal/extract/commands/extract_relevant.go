@@ -133,6 +133,10 @@ var llmPrompts, llmPromptsCut atomic.Int64
 // model_calls. Reset with llmBytesSent.
 var llmCalls atomic.Int64
 
+// relevantFormatRefused remembers an endpoint's 400 to response_format for the
+// rest of the run. Concurrent chunk calls may read and set it at the same time.
+var relevantFormatRefused atomic.Bool
+
 // maxRelevantPromptBytes caps every prompt extract-relevant sends the model:
 // chunkContent sizes each chunk so the chunk plus its header fits, and a
 // reduce prompt over it is not sent. No prompt is cut.
@@ -144,6 +148,7 @@ func resetModelUse() {
 	llmPrompts.Store(0)
 	llmPromptsCut.Store(0)
 	llmCalls.Store(0)
+	relevantFormatRefused.Store(false)
 }
 
 // modelUse returns the model and byte count to report, or nothing when no
@@ -192,9 +197,10 @@ and the path of a file holding one otherwise. The schema is checked before
 any model call: invalid JSON, a root that is not an object, a $ref that is
 not local ("#..."), a schema the validator cannot use, and --schema with a
 directory --path are usage errors (exit 2). Each request sends the schema
-with response_format json_schema and in the prompt; an endpoint that
-answers 400 is sent the request once more without response_format, and
-only that second request counts in model_calls. An answer that does not
+with response_format json_schema and in the prompt; once an endpoint answers
+400 to it, that request is sent once more without response_format and later
+requests omit it too. The refused request does not count in model_calls. An
+answer that does not
 validate is asked for once more with the errors in the prompt; one still
 invalid fails the run (exit 1), its raw answer in invalid_output, never as
 data. The chunks of one input merge in code, per top-level property, and a
@@ -960,8 +966,9 @@ Rules:
 // under the per-call timeout, and counts each request it sends in model_calls
 // and bytes_sent, whether or not it answered. With a format it sends
 // response_format; an endpoint that refuses that with a 400 is sent the same
-// prompt once more without it, and the refused request is not counted: it
-// was turned away before any model read it.
+// prompt once more without it, and the refusal is remembered so later schema
+// calls omit it. The refused request is not counted: it was turned away before
+// any model read it.
 func sendRelevantPrompt(ctx context.Context, client *llmapi.LLMClient, systemPrompt, userPrompt string, timeout int, format *llmapi.ResponseFormat) (string, error) {
 	messages := []llmapi.Message{{Role: "system", Content: systemPrompt}, {Role: "user", Content: userPrompt}}
 	promptBytes := int64(len(systemPrompt) + len(userPrompt))
@@ -972,6 +979,7 @@ func sendRelevantPrompt(ctx context.Context, client *llmapi.LLMClient, systemPro
 			countRelevantCalls(sent, promptBytes)
 			return answer, err
 		}
+		relevantFormatRefused.Store(true)
 		// The 400 answered the last request sent; any before it (a retried
 		// 429 or 5xx) reached the endpoint and count.
 		countRelevantCalls(sent-1, promptBytes)
