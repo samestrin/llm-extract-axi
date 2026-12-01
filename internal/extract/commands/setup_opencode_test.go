@@ -215,35 +215,7 @@ printf 'home view\n'
 		t.Fatal(err)
 	}
 
-	driver := `import { writeFileSync } from "node:fs"
-import { pathToFileURL } from "node:url"
-
-const { default: plugin } = await import(pathToFileURL(process.argv[2]).href)
-let contextHook
-const ctx = {
-  location: { directory: process.argv[3] },
-  session: { hook: async (name, fn) => {
-    if (name !== "context") throw new Error("unexpected hook " + name)
-    contextHook = fn
-  } },
-}
-await plugin.setup(ctx)
-async function fire(sessionID) {
-  const event = { sessionID, system: [] }
-  await contextHook(event)
-  return event.system
-}
-const first = await fire("session-one")
-const cached = await fire("session-one")
-const missed = await fire("session-two")
-writeFileSync(process.env.FAIL_FLAG, "fail")
-const failed = await fire("session-three")
-console.log(JSON.stringify({ first, cached, missed, failed }))
-`
-	driverPath := filepath.Join(dir, "driver.mjs")
-	if err := os.WriteFile(driverPath, []byte(driver), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	driverPath := filepath.Join("testdata", "opencode_driver.mjs")
 	calls := filepath.Join(dir, "calls")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
