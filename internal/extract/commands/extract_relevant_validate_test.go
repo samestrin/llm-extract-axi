@@ -479,3 +479,25 @@ func TestSchemaOneChunkKeepsRequiredAndItsRetry(t *testing.T) {
 		})
 	}
 }
+
+// Defends schema-aware relaxation: properties named "required" and "enum"
+// are schemas, not the keywords their names resemble. The root required rule
+// is relaxed, but both property schemas still enforce their types.
+func TestRelaxedSchemaKeepsPropertiesNamedLikeKeywords(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object","properties":{"required":{"type":"string"},"enum":{"type":"integer"}},"required":["required","enum"]}`)
+	resolved, err := resolveRelaxedSchema(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if problem := answerProblemAgainst(`{}`, resolved); problem != "" {
+		t.Errorf("empty object did not validate after required was relaxed: %s", problem)
+	}
+	for _, answer := range []string{`{"required":1}`, `{"enum":"not an integer"}`} {
+		if problem := answerProblemAgainst(answer, resolved); problem == "" {
+			t.Errorf("%s validated; a property named like a schema keyword lost its type check", answer)
+		}
+	}
+	if problem := answerProblemAgainst(`{"required":"present","enum":1}`, resolved); problem != "" {
+		t.Errorf("valid keyword-named properties did not validate: %s", problem)
+	}
+}
