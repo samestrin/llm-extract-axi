@@ -368,10 +368,10 @@ func checkSchemaRun(given bool, targetPath string) error {
 	return nil
 }
 
-// relevantFormat is the response_format the run's map calls send, or nil
-// without --schema.
+// relevantFormat is the response_format schema calls send, or nil without
+// --schema or after the endpoint has refused it with a 400 in this run.
 func relevantFormat() *llmapi.ResponseFormat {
-	if relevantSchema == nil {
+	if relevantSchema == nil || relevantFormatRefused.Load() {
 		return nil
 	}
 	return llmapi.JSONSchemaFormat(relevantSchemaName, relevantSchema)
