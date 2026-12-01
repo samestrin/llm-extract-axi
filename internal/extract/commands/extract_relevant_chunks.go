@@ -147,6 +147,14 @@ func mapChunks(ctx context.Context, client *llmapi.LLMClient, content, contextTe
 		return chunkedRead{err: err}
 	}
 	r := chunkedRead{read: min(len(chunks), maxChunks), total: len(chunks), atLeast: atLeast}
+	chunkResolved := relevantResolved
+	if relevantSchema != nil && r.read > 1 {
+		chunkResolved, err = resolveRelaxedSchema(relevantSchema)
+		if err != nil {
+			r.err = fmt.Errorf("preparing the per-chunk --schema validator failed: %w", err)
+			return r
+		}
+	}
 	answers := make([]string, r.read)
 	errs := make([]error, r.read)
 	var wg sync.WaitGroup
@@ -161,7 +169,7 @@ func mapChunks(ctx context.Context, client *llmapi.LLMClient, content, contextTe
 				return
 			}
 			defer func() { <-relevantCallSlots }()
-			answers[i], errs[i] = extractRelevantContent(ctx, client, chunks[i], contextText, extractRelevantTimeout)
+			answers[i], errs[i] = extractRelevantContentAgainst(ctx, client, chunks[i], contextText, extractRelevantTimeout, chunkResolved)
 		}()
 	}
 	wg.Wait()
