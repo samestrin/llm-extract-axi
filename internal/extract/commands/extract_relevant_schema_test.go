@@ -505,6 +505,9 @@ func TestSchemaUsageErrors(t *testing.T) {
 		// whose answer could never be checked.
 		{"bad keyword value", `{"type":5}`, file, "2020-12"},
 		{"another draft", `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object"}`, file, "2020-12"},
+		// A bare "#" is not a spelling of the draft 2020-12 URI: trimming
+		// every trailing "#" made it "" and let it through as no $schema.
+		{"bare # $schema", `{"$schema":"#","type":"object"}`, file, `$schema is \"#\"`},
 		{"dangling local $ref", `{"type":"object","properties":{"a":{"$ref":"#/$defs/missing"}}}`, file, "2020-12"},
 		{"directory path", priceSchema, dir, "directory"},
 		{"schema path is a directory", dir, file, "not a regular file"},
