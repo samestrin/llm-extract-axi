@@ -482,6 +482,11 @@ func TestSchemaUsageErrors(t *testing.T) {
 		{"array root", writeTemp(t, "arr.json", `[{"type":"object"}]`), file, "object"},
 		{"string root", writeTemp(t, "str.json", `"object"`), file, "object"},
 		{"boolean root", writeTemp(t, "bool.json", `true`), file, "object"},
+		// Written as files: an inline 5 or null is read as a file path,
+		// never as JSON. Each names the root's kind, so jsonKind's number
+		// and null cases stay defended.
+		{"number root", writeTemp(t, "num.json", `5`), file, "not a number"},
+		{"null root", writeTemp(t, "null.json", `null`), file, "not null"},
 		{"http $ref", withRef("http://example.com/s.json"), file, "$ref"},
 		{"https $ref", withRef("https://example.com/s.json#/a"), file, "$ref"},
 		{"file scheme $ref", withRef("file:///etc/passwd"), file, "$ref"},
@@ -492,6 +497,7 @@ func TestSchemaUsageErrors(t *testing.T) {
 		{"$ref deep in $defs", `{"$defs":{"a":{"items":[{"$ref":"https://x.test/y"}]}}}`, file, "$ref"},
 		{"non-local $dynamicRef", `{"$dynamicRef":"https://x.test/y"}`, file, "$dynamicRef"},
 		{"non-string $ref", `{"$ref":5}`, file, "$ref"},
+		{"object $ref", `{"$ref":{}}`, file, "$ref must be a string, not an object"},
 		// A schema the validator cannot use is refused before a model call
 		// whose answer could never be checked.
 		{"bad keyword value", `{"type":5}`, file, "2020-12"},

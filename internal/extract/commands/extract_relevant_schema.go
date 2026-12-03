@@ -240,6 +240,9 @@ func loadSchema(value string) (json.RawMessage, error) {
 		if !info.Mode().IsRegular() {
 			return nil, refuse("cannot read schema file %s: not a regular file", value)
 		}
+		// Stat has just found a regular file, so this fails only if the
+		// file changes in between: it is removed or loses its read
+		// permission.
 		if data, err = readCapped(value, maxSchemaFileBytes); err != nil {
 			return nil, refuse("cannot read schema file: %v", err)
 		}
@@ -256,10 +259,10 @@ func loadSchema(value string) (json.RawMessage, error) {
 	if compact.Len() >= maxRelevantPromptBytes-schemaFeedbackBytes {
 		return nil, refuse("the schema is %d bytes or more; it must fit in one %d-byte prompt with room for content", compact.Len(), maxRelevantPromptBytes)
 	}
+	// json.Compact has already refused anything Unmarshal would, so this
+	// cannot fail.
 	var root any
-	if err := json.Unmarshal(compact.Bytes(), &root); err != nil {
-		return nil, refuse("not valid JSON: %v", err)
-	}
+	_ = json.Unmarshal(compact.Bytes(), &root)
 	if _, ok := root.(map[string]any); !ok {
 		return nil, refuse("the schema's root must be a JSON object, not %s", jsonKind(root))
 	}
@@ -282,8 +285,9 @@ func jsonKind(v any) string {
 		return "a number"
 	case nil:
 		return "null"
+	default:
+		return "an object"
 	}
-	return "an object"
 }
 
 // checkSchemaRefs walks a decoded schema and refuses any $ref or $dynamicRef
