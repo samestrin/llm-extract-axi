@@ -61,6 +61,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.11.1
 
       # Shell tests for the build/CI scripts (the coverage gate's failure
       # branches and benchmarks/perf.sh). Its own step so a regression in a
