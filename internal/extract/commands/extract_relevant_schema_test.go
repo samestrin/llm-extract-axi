@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 // schemaRequest is one chat request the fake schema model received.
@@ -158,6 +159,74 @@ func schemaRunResult(t *testing.T, out string) ExtractRelevantResult {
 		t.Fatalf("output is not JSON: %v\n%s", err, out)
 	}
 	return got
+}
+
+// schemaAtChunkBudget returns a schema whose real prompt header leaves budget
+// bytes for content after the retry reserve. relevantPromptHeader supplies the
+// overhead so this boundary cannot drift from the prompt builder.
+func schemaAtChunkBudget(contextText string, budget int) string {
+	previous := relevantSchema
+	relevantSchema = json.RawMessage(`{}`)
+	fixedHeaderBytes := len(relevantPromptHeader(contextText)) - len(relevantSchema)
+	relevantSchema = previous
+
+	schemaBytes := maxRelevantPromptBytes - fixedHeaderBytes - schemaFeedbackBytes - budget
+	const prefix = `{"type":"object","description":"`
+	const suffix = `"}`
+	return prefix + strings.Repeat("x", schemaBytes-len(prefix)-len(suffix)) + suffix
+}
+
+// Defends the exact schema size boundary: the largest schema whose real header
+// leaves utf8.UTFMax bytes reaches the model, while one byte more is a usage
+// error before any call. A longer context must move that boundary by its length.
+func TestSchemaSizeBoundaryUsesTheRealContextHeader(t *testing.T) {
+	file := writeTemp(t, "page.txt", "😀")
+	contexts := []string{"price", "price" + strings.Repeat(" context", 100)}
+	var previousSchemaBytes, previousContextBytes int
+	for i, contextText := range contexts {
+		atLimit := schemaAtChunkBudget(contextText, utf8.UTFMax)
+		if i > 0 {
+			moved := previousSchemaBytes - len(atLimit)
+			want := len(contextText) - previousContextBytes
+			if moved != want {
+				t.Errorf("the context moved the schema boundary by %d bytes, want %d", moved, want)
+			}
+		}
+		previousSchemaBytes, previousContextBytes = len(atLimit), len(contextText)
+
+		t.Run("at limit "+string(rune('A'+i)), func(t *testing.T) {
+			m := newSchemaModel(t, `{}`)
+			code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", contextText, "--schema", atLimit, "--json")
+			if code != 0 {
+				t.Fatalf("exit %d at the largest accepted size:\n%s", code, out)
+			}
+			if n := len(m.sent()); n != 1 {
+				t.Fatalf("%d requests, want 1", n)
+			}
+			got := schemaRunResult(t, out)
+			if len(got.ExtractedParts) != 1 || got.ExtractedParts[0] != `{}` {
+				t.Errorf("extracted_parts = %q, want the model's answer", got.ExtractedParts)
+			}
+			if strings.Contains(out, "prompt header") || strings.Contains(out, "cannot hold the next character") {
+				t.Errorf("the accepted schema was refused at run time:\n%s", out)
+			}
+		})
+
+		t.Run("one byte over "+string(rune('A'+i)), func(t *testing.T) {
+			m := newSchemaModel(t, `{}`)
+			overLimit := schemaAtChunkBudget(contextText, utf8.UTFMax-1)
+			if len(overLimit) != len(atLimit)+1 {
+				t.Fatalf("the over-limit schema is %d bytes, want %d", len(overLimit), len(atLimit)+1)
+			}
+			code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", contextText, "--schema", overLimit, "--json")
+			if code != 2 {
+				t.Fatalf("exit %d one byte over the limit, want 2:\n%s", code, out)
+			}
+			if n := len(m.sent()); n != 0 {
+				t.Errorf("%d model requests, want none", n)
+			}
+		})
+	}
 }
 
 // Defends the inline form: a --schema value that starts with "{" once

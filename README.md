@@ -273,6 +273,8 @@ make cover-gate  # build, measure coverage, fail below 80%
 make hooks       # opt in to the pre-commit hook
 ```
 
+Development requires Node 24.11.1, the version pinned by `actions/setup-node` in `.github/workflows/test.yml`.
+
 The test targets build first because the end-to-end tests run the real binary. CI fails below 80% coverage.
 
 ## Support

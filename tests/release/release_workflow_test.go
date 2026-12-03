@@ -143,6 +143,34 @@ func TestReleaseWorkflowBuildJob(t *testing.T) {
 	}
 }
 
+// The OpenCode plugin test executes JavaScript, so both jobs that run the Go
+// suite must install the same explicit Node version instead of relying on
+// whatever a runner image happens to carry.
+func TestWorkflowsInstallPinnedNodeForPluginTest(t *testing.T) {
+	for _, tc := range []struct {
+		path, job, nextJob string
+	}{
+		{path: "../../.github/workflows/test.yml", job: "test", nextJob: "build"},
+		{path: releaseWorkflowPath, job: "build", nextJob: "publish"},
+	} {
+		body, err := os.ReadFile(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := strings.Index(string(body), "\n  "+tc.job+":\n")
+		end := strings.Index(string(body), "\n  "+tc.nextJob+":\n")
+		if start < 0 || end <= start {
+			t.Fatalf("%s no longer has the expected %s/%s job layout", tc.path, tc.job, tc.nextJob)
+		}
+		block := string(body)[start:end]
+		for _, want := range []string{"actions/setup-node@v4", "node-version: 24.11.1"} {
+			if !strings.Contains(block, want) {
+				t.Errorf("%s job %s is missing %q", tc.path, tc.job, want)
+			}
+		}
+	}
+}
+
 // release-build.sh must name all five platforms, so a platform cannot quietly
 // drop out of a release while the host-only run below still passes.
 func TestReleaseBuildNamesFivePlatforms(t *testing.T) {
