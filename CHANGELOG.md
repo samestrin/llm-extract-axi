@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-03
+
 ### Added
 
 - The MCP `extract_relevant` tool takes a `schema` argument and passes it to the CLI as `--schema` unchanged (inline JSON or a file path); the CLI keeps every check, so a bad schema or a directory path is the same usage error over MCP.
@@ -20,7 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- The demo GIF is re-rendered with the v2.1.1 release binary; before, its version line showed 2.0.0. The tape is unchanged.
+- The demo GIF is re-rendered with the v2.2.0 release-candidate binary, so its version line names this release. The tape is unchanged.
 - `extract-relevant --plain` and its `-o` summary now print what the run cost on one line, `model_calls: <n>, bytes_sent: <n>`, so text output no longer hides the cost that TOON and `--json` report. In `--plain` the line comes after any error, truncation, skip or note line and before the passages; the `-o` summary prints it after `Processing time:` and before any `Truncated:`/`Note:` line. A run that never reached a model prints no cost line.
 - `docs/output.md` now describes the plain cost line, the one-line directory failure list and its five-file cap, and the whole-run deadline that covers each file's map calls and its reduce call.
 - `README.md`, `docs/output.md`, `extract-relevant --help` and the Agent Skill now document `--schema`: the inline-or-file value, the checks made before any model call, the `response_format` request with its run-wide 400 fallback, the validated `data` on success, `invalid_output` after the retry, and `conflicts` for a chunked input.
