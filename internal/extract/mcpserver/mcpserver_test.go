@@ -172,6 +172,52 @@ func TestFetchToolOffersMaxBytes(t *testing.T) {
 	t.Fatal("no fetch tool")
 }
 
+// Defends Epic 22 T3: docs/output.md records, in the MCP paragraph, what T1
+// implemented — fetch passes max_bytes to --max-bytes and extract_relevant
+// passes max_chunks to --max-chunks, the steps a truncated or over-cap
+// result names. The probes drive each tool's build first, so the doc fails
+// only while the code holds the stated mapping.
+func TestDocsRecordTheMCPMaxBoundsPassThrough(t *testing.T) {
+	build := func(name, in string) []string {
+		var a args
+		if err := json.Unmarshal([]byte(in), &a); err != nil {
+			t.Fatal(err)
+		}
+		for _, tl := range tools {
+			if tl.name != name {
+				continue
+			}
+			got, err := tl.build(a)
+			if err != nil {
+				t.Fatalf("%s build: %v", name, err)
+			}
+			return got
+		}
+		t.Fatalf("no %s tool", name)
+		return nil
+	}
+	if got := build("fetch", `{"url":"http://x","max_bytes":33554432}`); !reflect.DeepEqual(got, []string{"fetch", "--max-bytes", "33554432", "--", "http://x"}) {
+		t.Fatalf("fetch max_bytes does not reach --max-bytes; the probe, not the docs, is wrong: %v", got)
+	}
+	if got := build("extract_relevant", `{"path":"p","context":"c","max_chunks":16}`); !reflect.DeepEqual(got, []string{"extract-relevant", "--path", "p", "--context", "c", "--max-chunks", "16"}) {
+		t.Fatalf("extract_relevant max_chunks does not reach --max-chunks; the probe, not the docs, is wrong: %v", got)
+	}
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "docs", "output.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	i := strings.Index(s, "## Through llm-extract-mcp")
+	if i < 0 {
+		t.Fatal("docs/output.md has no Through llm-extract-mcp section")
+	}
+	for _, want := range []string{"`max_chunks` to `--max-chunks`", "`max_bytes` to `--max-bytes`"} {
+		if !strings.Contains(s[i:], want) {
+			t.Errorf("docs/output.md's MCP paragraph does not record that the tool passes %s", want)
+		}
+	}
+}
+
 // Defends Epic 13 T5: a call with schema must run the CLI with
 // --schema <value>; a server that drops the argument would silently return
 // free text where the caller asked for schema-shaped JSON.
