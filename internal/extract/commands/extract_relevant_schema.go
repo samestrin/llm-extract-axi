@@ -63,7 +63,9 @@ const schemaFeedbackBytes = 2000
 const schemaFeedbackCut = " [cut]"
 
 // invalidOutputError is an answer that still broke --schema after the retry.
-// output is the raw answer, for the result's invalid_output.
+// output, for the result's invalid_output, is the answer as validated, with
+// one surrounding code fence removed if it had one; for a chunked input's
+// merge, the merged answer as validated.
 // merged says it is the chunks' answers merged, each validated against its
 // per-chunk schema (the relaxed schema on a multi-chunk input).
 type invalidOutputError struct {

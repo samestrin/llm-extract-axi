@@ -89,9 +89,11 @@ type ExtractRelevantResult struct {
 	// file left out is never left out silently.
 	Skipped map[string]int `json:"skipped,omitempty"`
 	SK      map[string]int `json:"sk,omitempty"`
-	// InvalidOutput is the raw answer that still broke --schema after the
-	// one retry: the run failed, and this is what the model said, never data.
-	// For a chunked input it is the first such chunk's answer.
+	// InvalidOutput is the answer that still broke --schema, as validated,
+	// with one surrounding code fence removed if it had one: the run failed,
+	// and this is what the model said, never data. For a chunked input it is
+	// the first such chunk's answer, or, when the merge does not validate,
+	// the merged answer as validated.
 	InvalidOutput string `json:"invalid_output,omitempty"`
 	IO            string `json:"io,omitempty"`
 	// Conflicts lists, for a chunked --schema input, each property whose
@@ -200,11 +202,12 @@ directory --path are usage errors (exit 2). Each request sends the schema
 with response_format json_schema and in the prompt; once an endpoint answers
 400 to it, that request is sent once more without response_format and later
 requests omit it too. The refused request does not count in model_calls. An
-answer that does not
-validate is asked for once more with the errors in the prompt; one still
-invalid fails the run (exit 1), its raw answer in invalid_output, never as
-data. The chunks of one input merge in code, per top-level property, and a
-later differing value is listed in conflicts.
+answer that does not validate is asked for once more with the errors in the
+prompt; one still invalid fails the run (exit 1), the answer as validated,
+with one surrounding code fence removed if it had one (for a chunked input's
+merge, the merged answer as validated), in invalid_output, never as data.
+The chunks of one input merge in code, per top-level property, and a later
+differing value is listed in conflicts.
 
 Examples:
   # Local files and directories
