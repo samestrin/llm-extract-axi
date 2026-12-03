@@ -231,6 +231,29 @@ func TestSchemaOutputFormatTable(t *testing.T) {
 	}
 }
 
+// Defends the --plain --schema payload byte for byte: after the cost line it
+// is the validated JSON exactly as the model wrote it, and nothing else. A
+// multi-line answer would show a prose separator, a re-encoding or a
+// trailing newline that a one-line answer hides. Epic 20 T3 removed the
+// branch that swapped the joined parts for Data; Data is only ever the one
+// part, so the output must not move.
+func TestSchemaPlainStdoutIsTheValidatedJSON(t *testing.T) {
+	const answer = "{\n  \"price\": 3\n}"
+	m := newSchemaModel(t, answer)
+	file := writeTemp(t, "page.txt", "The widget costs 3 dollars.")
+	code, out, stderr := runCLI(t, "extract-relevant", "--path", file, "--context", "price", "--schema", priceSchema, "--plain")
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	if stderr != "" {
+		t.Errorf("stderr = %q, want empty", stderr)
+	}
+	want := fmt.Sprintf("model_calls: 1, bytes_sent: %d\n\n%s", wantPromptBytes(t, m), answer)
+	if out != want {
+		t.Errorf("--plain stdout = %q, want %q", out, want)
+	}
+}
+
 // Defends the other side of data: a run without --schema extracts prose, and
 // no format invents a data field for it.
 func TestNoSchemaRunCarriesNoData(t *testing.T) {
