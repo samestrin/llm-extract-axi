@@ -3,16 +3,23 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/samestrin/llm-extract-axi/v2/internal/extract/commands"
 )
 
 // fakeCLI writes a script that echoes its arguments (or fails), standing in
@@ -462,4 +469,269 @@ url: "{{U}}"`, "{{U}}", missing)
 	if got := r.Content[0].(*mcp.TextContent).Text; got != wantFail {
 		t.Errorf("failure text:\n got %q\nwant %q", got, wantFail)
 	}
+}
+
+type helpFlag struct {
+	tool string
+	flag string
+}
+
+type rawHelpFlag struct {
+	command string
+	flag    string
+}
+
+var (
+	helpCommandPattern = regexp.MustCompile(`\bllm-extract\s+(fetch|extract-links|extract-relevant)\b`)
+	helpFlagPattern    = regexp.MustCompile(`(?:^|\s)(--[a-z][a-z0-9-]*|-[A-Za-z])\b`)
+)
+
+// Defends every next step help[] names: an MCP caller must be able to pass
+// each flag, not merely see a schema property that build forgets to forward.
+// The AST scan is limited to help-producing declarations, so cobra examples do
+// not become requirements. Cobra's built-in --help documents the CLI itself and
+// is not an MCP input; every other collected flag must be passed or allow-listed.
+func TestHelpFlagsHaveMCPArguments(t *testing.T) {
+	allowList := map[helpFlag]string{
+		{tool: "extract_relevant", flag: "--output"}: "MCP returns the passages inline, so a server-side output file is not needed to follow the narrowing step (owner answer, 2026-12-03)",
+	}
+	for key, reason := range allowList {
+		if strings.TrimSpace(reason) == "" {
+			t.Errorf("allow-listed %s %s has no reason", key.tool, key.flag)
+		}
+	}
+
+	raw := collectHelpFlags(t)
+	references := make(map[helpFlag]bool)
+	for _, ref := range raw {
+		tool := map[string]string{
+			"fetch":            "fetch",
+			"extract-links":    "extract_links",
+			"extract-relevant": "extract_relevant",
+		}[ref.command]
+		if ref.flag == "--help" {
+			continue
+		}
+		long := resolveHelpFlag(t, ref.command, ref.flag)
+		references[helpFlag{tool: tool, flag: long}] = true
+	}
+
+	// These are the motivating references. Without this assertion, a broken
+	// collector that finds nothing would make the guard pass vacuously.
+	for _, want := range []helpFlag{
+		{tool: "fetch", flag: "--max-bytes"},
+		{tool: "extract_relevant", flag: "--max-chunks"},
+		{tool: "extract_relevant", flag: "--output"},
+	} {
+		if !references[want] {
+			t.Errorf("help[] collector did not find %s %s", want.tool, want.flag)
+		}
+	}
+
+	built := builtToolFlags(t)
+	keys := make([]helpFlag, 0, len(references))
+	for key := range references {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].tool == keys[j].tool {
+			return keys[i].flag < keys[j].flag
+		}
+		return keys[i].tool < keys[j].tool
+	})
+	for _, key := range keys {
+		if _, omitted := allowList[key]; omitted {
+			continue
+		}
+		if !built[key.tool][key.flag] {
+			t.Errorf("%s help[] names %s, but the MCP tool build does not emit it", key.tool, key.flag)
+		}
+	}
+}
+
+func collectHelpFlags(t *testing.T) []rawHelpFlag {
+	t.Helper()
+	sources := []struct {
+		file    string
+		command string
+	}{
+		{file: "fetch.go", command: "fetch"},
+		{file: "extract_links.go", command: "extract-links"},
+		{file: "extract_relevant.go", command: "extract-relevant"},
+	}
+	var refs []rawHelpFlag
+	for _, source := range sources {
+		path := filepath.Join("..", "commands", source.file)
+		f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			t.Fatalf("read CLI help source %s: %v", path, err)
+		}
+		for _, decl := range f.Decls {
+			switch decl := decl.(type) {
+			case *ast.FuncDecl:
+				if !isHelpFunction(source.file, decl) {
+					continue
+				}
+				ast.Inspect(decl.Body, func(n ast.Node) bool {
+					var expressions []ast.Expr
+					switch n := n.(type) {
+					case *ast.ReturnStmt:
+						expressions = n.Results
+					case *ast.AssignStmt:
+						expressions = n.Rhs
+					case *ast.GenDecl:
+						for _, spec := range n.Specs {
+							values, ok := spec.(*ast.ValueSpec)
+							if ok {
+								expressions = append(expressions, values.Values...)
+							}
+						}
+					}
+					for _, expr := range expressions {
+						for _, helpExpr := range splitHelpExpressions(expr) {
+							refs = append(refs, flagsInHelpExpression(source.command, helpExpr)...)
+						}
+					}
+					return true
+				})
+			case *ast.GenDecl:
+				if source.file != "fetch.go" || decl.Tok != token.CONST {
+					continue
+				}
+				for _, spec := range decl.Specs {
+					values, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, name := range values.Names {
+						if strings.HasPrefix(name.Name, "fetchHelp") && i < len(values.Values) {
+							refs = append(refs, flagsInHelpExpression(source.command, values.Values[i])...)
+						}
+					}
+				}
+			}
+		}
+	}
+	return refs
+}
+
+func isHelpFunction(file string, decl *ast.FuncDecl) bool {
+	switch file {
+	case "fetch.go":
+		if decl.Recv != nil && len(decl.Recv.List) == 1 && decl.Name.Name == "nextStep" {
+			star, ok := decl.Recv.List[0].Type.(*ast.StarExpr)
+			if ok {
+				ident, ok := star.X.(*ast.Ident)
+				return ok && ident.Name == "fetchFailure"
+			}
+		}
+		return false
+	case "extract_links.go":
+		return decl.Recv == nil && decl.Name.Name == "extractLinksHelp"
+	case "extract_relevant.go":
+		return decl.Recv == nil && decl.Name.Name == "extractRelevantHelp"
+	default:
+		return false
+	}
+}
+
+func splitHelpExpressions(expr ast.Expr) []ast.Expr {
+	list, ok := expr.(*ast.CompositeLit)
+	if !ok {
+		return []ast.Expr{expr}
+	}
+	expressions := make([]ast.Expr, 0, len(list.Elts))
+	for _, element := range list.Elts {
+		if keyed, ok := element.(*ast.KeyValueExpr); ok {
+			element = keyed.Value
+		}
+		expressions = append(expressions, element)
+	}
+	return expressions
+}
+
+func flagsInHelpExpression(defaultCommand string, expr ast.Expr) []rawHelpFlag {
+	var parts []string
+	ast.Inspect(expr, func(n ast.Node) bool {
+		literal, ok := n.(*ast.BasicLit)
+		if !ok || literal.Kind != token.STRING {
+			return true
+		}
+		value, err := strconv.Unquote(literal.Value)
+		if err == nil {
+			parts = append(parts, value)
+		}
+		return true
+	})
+	text := strings.Join(parts, " ")
+	command := defaultCommand
+	if match := helpCommandPattern.FindStringSubmatch(text); match != nil {
+		command = match[1]
+	}
+	matches := helpFlagPattern.FindAllStringSubmatch(text, -1)
+	refs := make([]rawHelpFlag, 0, len(matches))
+	for _, match := range matches {
+		refs = append(refs, rawHelpFlag{command: command, flag: match[1]})
+	}
+	return refs
+}
+
+func resolveHelpFlag(t *testing.T, command, flag string) string {
+	t.Helper()
+	cmd, _, err := commands.RootCmd.Find([]string{command})
+	if err != nil || cmd.Name() != command {
+		t.Fatalf("find cobra command %s: %v", command, err)
+	}
+	name := strings.TrimLeft(flag, "-")
+	var registeredName string
+	if strings.HasPrefix(flag, "--") {
+		if registered := cmd.Flags().Lookup(name); registered != nil {
+			registeredName = "--" + registered.Name
+		}
+	} else if registered := cmd.Flags().ShorthandLookup(name); registered != nil {
+		registeredName = "--" + registered.Name
+	}
+	if registeredName == "" {
+		t.Fatalf("help[] names unknown flag %s for %s", flag, command)
+	}
+	return registeredName
+}
+
+func builtToolFlags(t *testing.T) map[string]map[string]bool {
+	t.Helper()
+	built := make(map[string]map[string]bool, len(tools))
+	for _, tl := range tools {
+		properties, ok := tl.schema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s has no schema properties", tl.name)
+		}
+		a := make(args, len(properties))
+		for name, raw := range properties {
+			property, ok := raw.(map[string]any)
+			if !ok {
+				t.Fatalf("%s property %s is not a schema", tl.name, name)
+			}
+			switch property["type"] {
+			case "string":
+				a[name] = "x"
+			case "integer", "number":
+				a[name] = float64(1)
+			case "boolean":
+				a[name] = true
+			default:
+				t.Fatalf("%s property %s has unsupported type %v", tl.name, name, property["type"])
+			}
+		}
+		argv, err := tl.build(a)
+		if err != nil {
+			t.Fatalf("build %s with every property set: %v", tl.name, err)
+		}
+		built[tl.name] = make(map[string]bool)
+		for _, arg := range argv {
+			if strings.HasPrefix(arg, "--") && arg != "--" {
+				built[tl.name][arg] = true
+			}
+		}
+	}
+	return built
 }
