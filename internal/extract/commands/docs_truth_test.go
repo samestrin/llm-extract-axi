@@ -436,21 +436,19 @@ func TestDocsMatchMinimalErrorKeys(t *testing.T) {
 }
 
 // TestChangelogRecordsEveryEpicFix defends epic 14 T6: each of T1 to T4 has a
-// Fixed entry in Unreleased, and the file names no issue id or epic number,
-// so a reader gets the change in user terms and no internal reference.
+// Fixed entry in the active changelog entry, and the file names no issue id or
+// epic number, so a reader gets the change in user terms and no internal
+// reference. After release prep moves the changes out of Unreleased, the active
+// entry is the first dated version below it.
 func TestChangelogRecordsEveryEpicFix(t *testing.T) {
 	log := readRepoFile(t, "CHANGELOG.md")
 	for _, bad := range regexp.MustCompile(`\bEST-\d+\b|\bepic [0-9]+\b`).FindAllString(log, -1) {
 		t.Errorf("CHANGELOG.md names %q; a changelog entry describes the change to a user, not the issue or epic behind it", bad)
 	}
 
-	start := strings.Index(log, "## [Unreleased]")
-	if start < 0 {
-		t.Fatal("CHANGELOG.md has no Unreleased section")
-	}
-	unreleased := log[start:]
-	if end := strings.Index(unreleased[len("## [Unreleased]"):], "\n## ["); end >= 0 {
-		unreleased = unreleased[:len("## [Unreleased]")+end]
+	name, entry := activeChangelogEntry(log)
+	if name == "" {
+		t.Fatal("CHANGELOG.md has no active Unreleased or dated version entry")
 	}
 	for _, want := range []struct{ change, probe string }{
 		{"T1", "converts to no Markdown text"},
@@ -458,9 +456,48 @@ func TestChangelogRecordsEveryEpicFix(t *testing.T) {
 		{"T3", "`err`"},
 		{"T4", "mailto"},
 	} {
-		if !strings.Contains(unreleased, want.probe) {
-			t.Errorf("Unreleased does not record %s (no %q), so a reader cannot learn that change from the changelog", want.change, want.probe)
+		if !strings.Contains(entry, want.probe) {
+			t.Errorf("%s does not record %s (no %q), so a reader cannot learn that change from the changelog", name, want.change, want.probe)
 		}
+	}
+}
+
+// activeChangelogEntry returns Unreleased while it has content, or the first
+// dated version after release prep leaves Unreleased empty. Restricting the
+// checks to this entry prevents an old release from hiding a missing new note.
+func activeChangelogEntry(log string) (name, entry string) {
+	headings := regexp.MustCompile(`(?m)^## \[([^]]+)\]`).FindAllStringSubmatchIndex(log, -1)
+	for i, heading := range headings {
+		name = log[heading[2]:heading[3]]
+		start := heading[1]
+		end := len(log)
+		if i+1 < len(headings) {
+			end = headings[i+1][0]
+		}
+		entry = log[start:end]
+		if strings.TrimSpace(entry) != "" {
+			return name, entry
+		}
+	}
+	return "", ""
+}
+
+// TestActiveChangelogEntry defends release prep against both stale-section
+// layouts: notes still under Unreleased and notes moved to a dated version.
+func TestActiveChangelogEntry(t *testing.T) {
+	for _, tc := range []struct{ name, log, wantName, wantBody string }{
+		{"unreleased", "# Changelog\n## [Unreleased]\n\nnew fix\n## [1.0.0] - 2026-01-01\nold fix\n", "Unreleased", "new fix"},
+		{"released", "# Changelog\n## [Unreleased]\n\n## [1.1.0] - 2026-01-02\nnew fix\n## [1.0.0] - 2026-01-01\nold fix\n", "1.1.0", "new fix"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name, entry := activeChangelogEntry(tc.log)
+			if name != tc.wantName || !strings.Contains(entry, tc.wantBody) {
+				t.Fatalf("activeChangelogEntry() = %q, %q; want %q containing %q", name, entry, tc.wantName, tc.wantBody)
+			}
+		})
+	}
+	if name, entry := activeChangelogEntry("# Changelog\n## [Unreleased]\n"); name != "" || entry != "" {
+		t.Fatalf("empty changelog selected %q with body %q", name, entry)
 	}
 }
 
