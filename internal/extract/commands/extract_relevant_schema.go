@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/jsonschema-go/jsonschema"
 
@@ -344,8 +345,10 @@ func checkLocalRef(key string, val any) error {
 
 // checkSchemaRun loads --schema when it was given and refuses it with a
 // directory --path: a directory's files each answer on their own, and their
-// answers have no rule to merge by. It sets relevantSchema, or clears it
-// when there is no --schema, and relevantResolved with it.
+// answers have no rule to merge by. It also refuses a schema whose real prompt
+// header leaves the chunker less than utf8.UTFMax bytes. It sets
+// relevantSchema, or clears it when there is no --schema, and relevantResolved
+// with it.
 func checkSchemaRun(given bool, targetPath string) error {
 	relevantSchema, relevantResolved = nil, nil
 	if !given {
@@ -364,7 +367,13 @@ func checkSchemaRun(given bool, targetPath string) error {
 			return output.UsageError(errors.New("--schema cannot be used with a directory --path; name one file or URL"))
 		}
 	}
-	relevantSchema, relevantResolved = schema, resolved
+	relevantSchema = schema
+	chunkBudget := maxRelevantPromptBytes - len(relevantPromptHeader(extractRelevantContext)) - schemaFeedbackBytes
+	if chunkBudget < utf8.UTFMax {
+		relevantSchema = nil
+		return output.UsageError(fmt.Errorf("--schema: the schema and --context leave a %d-byte chunk budget; at least %d bytes are required", chunkBudget, utf8.UTFMax))
+	}
+	relevantResolved = resolved
 	return nil
 }
 
