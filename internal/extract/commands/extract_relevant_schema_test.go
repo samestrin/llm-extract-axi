@@ -479,6 +479,9 @@ func TestSchemaUsageErrors(t *testing.T) {
 		{"invalid JSON inline", `{"type":`, file, "not valid JSON"},
 		{"invalid JSON file", writeTemp(t, "bad.json", `{"type":`), file, "not valid JSON"},
 		{"trailing data", `{"type":"object"} {}`, file, "not valid JSON"},
+		// Valid JSON that json.Compact passes but Unmarshal cannot decode:
+		// without the decode guard it reached the model unchecked.
+		{"number beyond float64", writeTemp(t, "big.json", `{"type":1e400}`), file, "cannot be decoded"},
 		{"array root", writeTemp(t, "arr.json", `[{"type":"object"}]`), file, "object"},
 		{"string root", writeTemp(t, "str.json", `"object"`), file, "object"},
 		{"boolean root", writeTemp(t, "bool.json", `true`), file, "object"},

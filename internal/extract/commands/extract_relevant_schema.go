@@ -259,10 +259,12 @@ func loadSchema(value string) (json.RawMessage, error) {
 	if compact.Len() >= maxRelevantPromptBytes-schemaFeedbackBytes {
 		return nil, refuse("the schema is %d bytes or more; it must fit in one %d-byte prompt with room for content", compact.Len(), maxRelevantPromptBytes)
 	}
-	// json.Compact has already refused anything Unmarshal would, so this
-	// cannot fail.
+	// json.Compact has refused bad syntax; what is left for Unmarshal to
+	// refuse is valid JSON it cannot decode, such as a number beyond float64.
 	var root any
-	_ = json.Unmarshal(compact.Bytes(), &root)
+	if err := json.Unmarshal(compact.Bytes(), &root); err != nil {
+		return nil, refuse("valid JSON that cannot be decoded: %v", err)
+	}
 	if _, ok := root.(map[string]any); !ok {
 		return nil, refuse("the schema's root must be a JSON object, not %s", jsonKind(root))
 	}
