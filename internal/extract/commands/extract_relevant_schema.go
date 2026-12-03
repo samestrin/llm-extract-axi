@@ -89,11 +89,13 @@ func resolveSchema(schema json.RawMessage) (*jsonschema.Resolved, error) {
 	if err := json.Unmarshal(schema, &s); err != nil {
 		return nil, refuse(err)
 	}
-	// A trailing "#" is an equivalent spelling of the draft 2020-12 URI:
-	// the empty fragment names the whole document. It is normalized away
-	// before the check and before Resolve, so a schema spelled that way is
-	// the draft 2020-12 schema, not another draft.
-	s.Schema = strings.TrimSuffix(s.Schema, "#")
+	// The draft 2020-12 URI ending in "#" is an equivalent spelling: the
+	// empty fragment names the whole document. Only that spelling is
+	// normalized, before the check and before Resolve, so a bare "#" or
+	// another URI ending in "#" is still refused, not read as no $schema.
+	if s.Schema == draft202012+"#" {
+		s.Schema = draft202012
+	}
 	if s.Schema != "" && s.Schema != draft202012 {
 		return nil, refuse(fmt.Errorf("$schema is %q", s.Schema))
 	}
