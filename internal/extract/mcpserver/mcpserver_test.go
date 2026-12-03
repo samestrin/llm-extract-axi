@@ -79,6 +79,13 @@ func TestBuildMapsArguments(t *testing.T) {
 			[]string{"extract-relevant", "--path", "p", "--context", "c", "--schema", `{"type":"object"}`}},
 		{"extract_relevant", `{"path":"p","context":"c","schema":"schema.json"}`,
 			[]string{"extract-relevant", "--path", "p", "--context", "c", "--schema", "schema.json"}},
+		// Epic 22 T1: a truncated result's help[] says to raise
+		// --max-chunks, and an over-cap fetch says to raise --max-bytes;
+		// an MCP caller must be able to take either step.
+		{"extract_relevant", `{"path":"./f.md","context":"x","max_chunks":16}`,
+			[]string{"extract-relevant", "--path", "./f.md", "--context", "x", "--max-chunks", "16"}},
+		{"fetch", `{"url":"http://x","max_bytes":33554432}`,
+			[]string{"fetch", "--max-bytes", "33554432", "--", "http://x"}},
 	}
 	for _, c := range cases {
 		var a args
@@ -117,6 +124,48 @@ func TestFetchToolOffersOutputAndFields(t *testing.T) {
 		}
 		if !strings.Contains(tl.description, "markdown") {
 			t.Errorf("fetch description does not mention markdown: %q", tl.description)
+		}
+		return
+	}
+	t.Fatal("no fetch tool")
+}
+
+// Defends Epic 22 T1: a truncated extract-relevant result's help[] names a
+// run with a raised --max-chunks, so the tool must offer max_chunks and say
+// so, or an MCP caller is told to take a step it has no way to take. The CLI
+// also takes a URL as --path, which the path description must not hide.
+func TestExtractRelevantToolOffersMaxChunks(t *testing.T) {
+	for _, tl := range tools {
+		if tl.name != "extract_relevant" {
+			continue
+		}
+		props, _ := tl.schema["properties"].(map[string]any)
+		if _, ok := props["max_chunks"]; !ok {
+			t.Error("extract_relevant tool has no \"max_chunks\" argument")
+		}
+		if !strings.Contains(tl.description, "max_chunks") {
+			t.Errorf("extract_relevant description does not mention max_chunks: %q", tl.description)
+		}
+		path, _ := props["path"].(map[string]any)
+		if d, _ := path["description"].(string); !strings.Contains(d, "URL") {
+			t.Errorf("extract_relevant path description does not mention a URL: %q", d)
+		}
+		return
+	}
+	t.Fatal("no extract_relevant tool")
+}
+
+// Defends Epic 22 T1: a fetch over the body cap fails with a help[] step to
+// run again with a larger --max-bytes (fetch.go nextStep), so the tool must
+// offer max_bytes, or an MCP caller cannot follow it.
+func TestFetchToolOffersMaxBytes(t *testing.T) {
+	for _, tl := range tools {
+		if tl.name != "fetch" {
+			continue
+		}
+		props, _ := tl.schema["properties"].(map[string]any)
+		if _, ok := props["max_bytes"]; !ok {
+			t.Error("fetch tool has no \"max_bytes\" argument")
 		}
 		return
 	}

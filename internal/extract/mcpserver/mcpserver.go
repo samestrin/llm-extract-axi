@@ -123,7 +123,7 @@ func need(a args, keys ...string) error {
 var tools = []tool{
 	{
 		name:        "fetch",
-		description: "Fetch a URL and return a TOON envelope: url, status, content_type, bytes (the whole body size), truncated, and body (the first 4096 bytes, cut on a character boundary). Use head to set the cut or full for the whole body; output saves the whole body (including a non-text body, which the envelope leaves empty) to a file path and leaves body out; fields selects envelope fields. With format=markdown the body is the main content of an HTML page as Markdown, made without a model: bytes and truncated then describe the Markdown, source_bytes the fetched HTML, and title and byline come from the page; a page that is not HTML or has no main content is an error, never an empty body. A challenge page or failed fetch is an error, not an empty result.",
+		description: "Fetch a URL and return a TOON envelope: url, status, content_type, bytes (the whole body size), truncated, and body (the first 4096 bytes, cut on a character boundary). Use head to set the cut or full for the whole body; output saves the whole body (including a non-text body, which the envelope leaves empty) to a file path and leaves body out; fields selects envelope fields. With format=markdown the body is the main content of an HTML page as Markdown, made without a model: bytes and truncated then describe the Markdown, source_bytes the fetched HTML, and title and byline come from the page; a page that is not HTML or has no main content is an error, never an empty body. A challenge page or failed fetch is an error, not an empty result; a body over the size cap is an error whose help[] step can be followed with max_bytes.",
 		schema: schema([]string{"url"}, map[string]any{
 			"url":        prop("string", "URL to fetch"),
 			"timeout":    prop("integer", "Per-attempt timeout in seconds"),
@@ -134,6 +134,7 @@ var tools = []tool{
 			"output":     prop("string", "Save the whole body to this file path (absolute, or relative to the server's working directory); the envelope then leaves body out; not together with head or full"),
 			"fields":     prop("string", "Comma-separated envelope fields to return, e.g. bytes,truncated,output"),
 			"format":     prop("string", "raw (the body as received, the default) or markdown (the main content of an HTML page as Markdown)"),
+			"max_bytes":  prop("integer", "Maximum response body size in bytes; a larger body is an error (default 16 MiB)"),
 		}),
 		build: func(a args) ([]string, error) {
 			if err := need(a, "url"); err != nil {
@@ -143,6 +144,9 @@ var tools = []tool{
 			out = a.flagInt(out, "timeout", "--timeout")
 			out = a.flagInt(out, "retries", "--retries")
 			out = a.flagStr(out, "user_agent", "--user-agent")
+			// max_bytes is the step a body over the cap names; the CLI
+			// rejects a value below 1.
+			out = a.flagInt(out, "max_bytes", "--max-bytes")
 			// format, head, full, output and fields pass through unchanged;
 			// the CLI rejects a bad format, a bad cut, a bad field or a bad
 			// combination, so the server holds no logic of its own.
@@ -175,13 +179,14 @@ var tools = []tool{
 	},
 	{
 		name:        "extract_relevant",
-		description: "Reduce a file or directory to the content relevant to a context, using a model. With schema, the tool asks the model for JSON that follows that JSON Schema; a file path is required then, not a directory.",
+		description: "Reduce a file or directory to the content relevant to a context, using a model. With schema, the tool asks the model for JSON that follows that JSON Schema; a file path is required then, not a directory. A result that read only part of its input says it is truncated, and its help[] step to raise --max-chunks can be followed with max_chunks.",
 		schema: schema([]string{"path", "context"}, map[string]any{
-			"path":        prop("string", "File or directory path to process"),
+			"path":        prop("string", "File, directory or URL to process"),
 			"context":     prop("string", "What content to extract"),
 			"schema":      prop("string", "JSON Schema the answer must follow: inline JSON (starts with {) or a file path; not with a directory path"),
 			"concurrency": prop("integer", "Concurrent API calls for directory processing"),
 			"timeout":     prop("integer", "API call timeout in seconds"),
+			"max_chunks":  prop("integer", "Maximum chunks sent to the model per input file, page or URL (default 8); raise it to read past a truncated result"),
 		}),
 		build: func(a args) ([]string, error) {
 			if err := need(a, "path", "context"); err != nil {
@@ -193,6 +198,8 @@ var tools = []tool{
 			// the server holds no logic of its own.
 			out = a.flagStr(out, "schema", "--schema")
 			out = a.flagInt(out, "concurrency", "--concurrency")
+			// max_chunks passes through unchanged; the CLI rejects a bad value.
+			out = a.flagInt(out, "max_chunks", "--max-chunks")
 			return a.flagInt(out, "timeout", "--timeout"), nil
 		},
 	},
