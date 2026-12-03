@@ -3,16 +3,23 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/samestrin/llm-extract-axi/v2/internal/extract/commands"
 )
 
 // fakeCLI writes a script that echoes its arguments (or fails), standing in
@@ -79,6 +86,13 @@ func TestBuildMapsArguments(t *testing.T) {
 			[]string{"extract-relevant", "--path", "p", "--context", "c", "--schema", `{"type":"object"}`}},
 		{"extract_relevant", `{"path":"p","context":"c","schema":"schema.json"}`,
 			[]string{"extract-relevant", "--path", "p", "--context", "c", "--schema", "schema.json"}},
+		// Epic 22 T1: a truncated result's help[] says to raise
+		// --max-chunks, and an over-cap fetch says to raise --max-bytes;
+		// an MCP caller must be able to take either step.
+		{"extract_relevant", `{"path":"./f.md","context":"x","max_chunks":16}`,
+			[]string{"extract-relevant", "--path", "./f.md", "--context", "x", "--max-chunks", "16"}},
+		{"fetch", `{"url":"http://x","max_bytes":33554432}`,
+			[]string{"fetch", "--max-bytes", "33554432", "--", "http://x"}},
 	}
 	for _, c := range cases {
 		var a args
@@ -121,6 +135,94 @@ func TestFetchToolOffersOutputAndFields(t *testing.T) {
 		return
 	}
 	t.Fatal("no fetch tool")
+}
+
+// Defends Epic 22 T1: a truncated extract-relevant result's help[] names a
+// run with a raised --max-chunks, so the tool must offer max_chunks and say
+// so, or an MCP caller is told to take a step it has no way to take. The CLI
+// also takes a URL as --path, which the path description must not hide.
+func TestExtractRelevantToolOffersMaxChunks(t *testing.T) {
+	for _, tl := range tools {
+		if tl.name != "extract_relevant" {
+			continue
+		}
+		props, _ := tl.schema["properties"].(map[string]any)
+		if _, ok := props["max_chunks"]; !ok {
+			t.Error("extract_relevant tool has no \"max_chunks\" argument")
+		}
+		if !strings.Contains(tl.description, "max_chunks") {
+			t.Errorf("extract_relevant description does not mention max_chunks: %q", tl.description)
+		}
+		path, _ := props["path"].(map[string]any)
+		if d, _ := path["description"].(string); !strings.Contains(d, "URL") {
+			t.Errorf("extract_relevant path description does not mention a URL: %q", d)
+		}
+		return
+	}
+	t.Fatal("no extract_relevant tool")
+}
+
+// Defends Epic 22 T1: a fetch over the body cap fails with a help[] step to
+// run again with a larger --max-bytes (fetch.go nextStep), so the tool must
+// offer max_bytes, or an MCP caller cannot follow it.
+func TestFetchToolOffersMaxBytes(t *testing.T) {
+	for _, tl := range tools {
+		if tl.name != "fetch" {
+			continue
+		}
+		props, _ := tl.schema["properties"].(map[string]any)
+		if _, ok := props["max_bytes"]; !ok {
+			t.Error("fetch tool has no \"max_bytes\" argument")
+		}
+		return
+	}
+	t.Fatal("no fetch tool")
+}
+
+// Defends Epic 22 T3: docs/output.md records, in the MCP paragraph, what T1
+// implemented — fetch passes max_bytes to --max-bytes and extract_relevant
+// passes max_chunks to --max-chunks, the steps a truncated or over-cap
+// result names. The probes drive each tool's build first, so the doc fails
+// only while the code holds the stated mapping.
+func TestDocsRecordTheMCPMaxBoundsPassThrough(t *testing.T) {
+	build := func(name, in string) []string {
+		var a args
+		if err := json.Unmarshal([]byte(in), &a); err != nil {
+			t.Fatal(err)
+		}
+		for _, tl := range tools {
+			if tl.name != name {
+				continue
+			}
+			got, err := tl.build(a)
+			if err != nil {
+				t.Fatalf("%s build: %v", name, err)
+			}
+			return got
+		}
+		t.Fatalf("no %s tool", name)
+		return nil
+	}
+	if got := build("fetch", `{"url":"http://x","max_bytes":33554432}`); !reflect.DeepEqual(got, []string{"fetch", "--max-bytes", "33554432", "--", "http://x"}) {
+		t.Fatalf("fetch max_bytes does not reach --max-bytes; the probe, not the docs, is wrong: %v", got)
+	}
+	if got := build("extract_relevant", `{"path":"p","context":"c","max_chunks":16}`); !reflect.DeepEqual(got, []string{"extract-relevant", "--path", "p", "--context", "c", "--max-chunks", "16"}) {
+		t.Fatalf("extract_relevant max_chunks does not reach --max-chunks; the probe, not the docs, is wrong: %v", got)
+	}
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "docs", "output.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	i := strings.Index(s, "## Through llm-extract-mcp")
+	if i < 0 {
+		t.Fatal("docs/output.md has no Through llm-extract-mcp section")
+	}
+	for _, want := range []string{"`max_chunks` to `--max-chunks`", "`max_bytes` to `--max-bytes`"} {
+		if !strings.Contains(s[i:], want) {
+			t.Errorf("docs/output.md's MCP paragraph does not record that the tool passes %s", want)
+		}
+	}
 }
 
 // Defends Epic 13 T5: a call with schema must run the CLI with
@@ -367,4 +469,269 @@ url: "{{U}}"`, "{{U}}", missing)
 	if got := r.Content[0].(*mcp.TextContent).Text; got != wantFail {
 		t.Errorf("failure text:\n got %q\nwant %q", got, wantFail)
 	}
+}
+
+type helpFlag struct {
+	tool string
+	flag string
+}
+
+type rawHelpFlag struct {
+	command string
+	flag    string
+}
+
+var (
+	helpCommandPattern = regexp.MustCompile(`\bllm-extract\s+(fetch|extract-links|extract-relevant)\b`)
+	helpFlagPattern    = regexp.MustCompile(`(?:^|\s)(--[a-z][a-z0-9-]*|-[A-Za-z])\b`)
+)
+
+// Defends every next step help[] names: an MCP caller must be able to pass
+// each flag, not merely see a schema property that build forgets to forward.
+// The AST scan is limited to help-producing declarations, so cobra examples do
+// not become requirements. Cobra's built-in --help documents the CLI itself and
+// is not an MCP input; every other collected flag must be passed or allow-listed.
+func TestHelpFlagsHaveMCPArguments(t *testing.T) {
+	allowList := map[helpFlag]string{
+		{tool: "extract_relevant", flag: "--output"}: "MCP returns the passages inline, so a server-side output file is not needed to follow the narrowing step (owner answer, 2026-12-03)",
+	}
+	for key, reason := range allowList {
+		if strings.TrimSpace(reason) == "" {
+			t.Errorf("allow-listed %s %s has no reason", key.tool, key.flag)
+		}
+	}
+
+	raw := collectHelpFlags(t)
+	references := make(map[helpFlag]bool)
+	for _, ref := range raw {
+		tool := map[string]string{
+			"fetch":            "fetch",
+			"extract-links":    "extract_links",
+			"extract-relevant": "extract_relevant",
+		}[ref.command]
+		if ref.flag == "--help" {
+			continue
+		}
+		long := resolveHelpFlag(t, ref.command, ref.flag)
+		references[helpFlag{tool: tool, flag: long}] = true
+	}
+
+	// These are the motivating references. Without this assertion, a broken
+	// collector that finds nothing would make the guard pass vacuously.
+	for _, want := range []helpFlag{
+		{tool: "fetch", flag: "--max-bytes"},
+		{tool: "extract_relevant", flag: "--max-chunks"},
+		{tool: "extract_relevant", flag: "--output"},
+	} {
+		if !references[want] {
+			t.Errorf("help[] collector did not find %s %s", want.tool, want.flag)
+		}
+	}
+
+	built := builtToolFlags(t)
+	keys := make([]helpFlag, 0, len(references))
+	for key := range references {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].tool == keys[j].tool {
+			return keys[i].flag < keys[j].flag
+		}
+		return keys[i].tool < keys[j].tool
+	})
+	for _, key := range keys {
+		if _, omitted := allowList[key]; omitted {
+			continue
+		}
+		if !built[key.tool][key.flag] {
+			t.Errorf("%s help[] names %s, but the MCP tool build does not emit it", key.tool, key.flag)
+		}
+	}
+}
+
+func collectHelpFlags(t *testing.T) []rawHelpFlag {
+	t.Helper()
+	sources := []struct {
+		file    string
+		command string
+	}{
+		{file: "fetch.go", command: "fetch"},
+		{file: "extract_links.go", command: "extract-links"},
+		{file: "extract_relevant.go", command: "extract-relevant"},
+	}
+	var refs []rawHelpFlag
+	for _, source := range sources {
+		path := filepath.Join("..", "commands", source.file)
+		f, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			t.Fatalf("read CLI help source %s: %v", path, err)
+		}
+		for _, decl := range f.Decls {
+			switch decl := decl.(type) {
+			case *ast.FuncDecl:
+				if !isHelpFunction(source.file, decl) {
+					continue
+				}
+				ast.Inspect(decl.Body, func(n ast.Node) bool {
+					var expressions []ast.Expr
+					switch n := n.(type) {
+					case *ast.ReturnStmt:
+						expressions = n.Results
+					case *ast.AssignStmt:
+						expressions = n.Rhs
+					case *ast.GenDecl:
+						for _, spec := range n.Specs {
+							values, ok := spec.(*ast.ValueSpec)
+							if ok {
+								expressions = append(expressions, values.Values...)
+							}
+						}
+					}
+					for _, expr := range expressions {
+						for _, helpExpr := range splitHelpExpressions(expr) {
+							refs = append(refs, flagsInHelpExpression(source.command, helpExpr)...)
+						}
+					}
+					return true
+				})
+			case *ast.GenDecl:
+				if source.file != "fetch.go" || decl.Tok != token.CONST {
+					continue
+				}
+				for _, spec := range decl.Specs {
+					values, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, name := range values.Names {
+						if strings.HasPrefix(name.Name, "fetchHelp") && i < len(values.Values) {
+							refs = append(refs, flagsInHelpExpression(source.command, values.Values[i])...)
+						}
+					}
+				}
+			}
+		}
+	}
+	return refs
+}
+
+func isHelpFunction(file string, decl *ast.FuncDecl) bool {
+	switch file {
+	case "fetch.go":
+		if decl.Recv != nil && len(decl.Recv.List) == 1 && decl.Name.Name == "nextStep" {
+			star, ok := decl.Recv.List[0].Type.(*ast.StarExpr)
+			if ok {
+				ident, ok := star.X.(*ast.Ident)
+				return ok && ident.Name == "fetchFailure"
+			}
+		}
+		return false
+	case "extract_links.go":
+		return decl.Recv == nil && decl.Name.Name == "extractLinksHelp"
+	case "extract_relevant.go":
+		return decl.Recv == nil && decl.Name.Name == "extractRelevantHelp"
+	default:
+		return false
+	}
+}
+
+func splitHelpExpressions(expr ast.Expr) []ast.Expr {
+	list, ok := expr.(*ast.CompositeLit)
+	if !ok {
+		return []ast.Expr{expr}
+	}
+	expressions := make([]ast.Expr, 0, len(list.Elts))
+	for _, element := range list.Elts {
+		if keyed, ok := element.(*ast.KeyValueExpr); ok {
+			element = keyed.Value
+		}
+		expressions = append(expressions, element)
+	}
+	return expressions
+}
+
+func flagsInHelpExpression(defaultCommand string, expr ast.Expr) []rawHelpFlag {
+	var parts []string
+	ast.Inspect(expr, func(n ast.Node) bool {
+		literal, ok := n.(*ast.BasicLit)
+		if !ok || literal.Kind != token.STRING {
+			return true
+		}
+		value, err := strconv.Unquote(literal.Value)
+		if err == nil {
+			parts = append(parts, value)
+		}
+		return true
+	})
+	text := strings.Join(parts, " ")
+	command := defaultCommand
+	if match := helpCommandPattern.FindStringSubmatch(text); match != nil {
+		command = match[1]
+	}
+	matches := helpFlagPattern.FindAllStringSubmatch(text, -1)
+	refs := make([]rawHelpFlag, 0, len(matches))
+	for _, match := range matches {
+		refs = append(refs, rawHelpFlag{command: command, flag: match[1]})
+	}
+	return refs
+}
+
+func resolveHelpFlag(t *testing.T, command, flag string) string {
+	t.Helper()
+	cmd, _, err := commands.RootCmd.Find([]string{command})
+	if err != nil || cmd.Name() != command {
+		t.Fatalf("find cobra command %s: %v", command, err)
+	}
+	name := strings.TrimLeft(flag, "-")
+	var registeredName string
+	if strings.HasPrefix(flag, "--") {
+		if registered := cmd.Flags().Lookup(name); registered != nil {
+			registeredName = "--" + registered.Name
+		}
+	} else if registered := cmd.Flags().ShorthandLookup(name); registered != nil {
+		registeredName = "--" + registered.Name
+	}
+	if registeredName == "" {
+		t.Fatalf("help[] names unknown flag %s for %s", flag, command)
+	}
+	return registeredName
+}
+
+func builtToolFlags(t *testing.T) map[string]map[string]bool {
+	t.Helper()
+	built := make(map[string]map[string]bool, len(tools))
+	for _, tl := range tools {
+		properties, ok := tl.schema["properties"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s has no schema properties", tl.name)
+		}
+		a := make(args, len(properties))
+		for name, raw := range properties {
+			property, ok := raw.(map[string]any)
+			if !ok {
+				t.Fatalf("%s property %s is not a schema", tl.name, name)
+			}
+			switch property["type"] {
+			case "string":
+				a[name] = "x"
+			case "integer", "number":
+				a[name] = float64(1)
+			case "boolean":
+				a[name] = true
+			default:
+				t.Fatalf("%s property %s has unsupported type %v", tl.name, name, property["type"])
+			}
+		}
+		argv, err := tl.build(a)
+		if err != nil {
+			t.Fatalf("build %s with every property set: %v", tl.name, err)
+		}
+		built[tl.name] = make(map[string]bool)
+		for _, arg := range argv {
+			if strings.HasPrefix(arg, "--") && arg != "--" {
+				built[tl.name][arg] = true
+			}
+		}
+	}
+	return built
 }

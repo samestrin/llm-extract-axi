@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- The MCP `extract_relevant` tool takes `max_chunks` and passes it to the CLI as `--max-chunks`, and the MCP `fetch` tool takes `max_bytes` and passes it as `--max-bytes`, so a truncated result or a body over the size cap can be re-run with the raised bound over MCP.
+
 ### Fixed
 
 - `extract-relevant --schema` refuses a schema whose `$schema` is a bare `"#"` (exit 2), instead of reading it as no `$schema`. Only the draft 2020-12 URI ending in `#` is still accepted as that URI.
