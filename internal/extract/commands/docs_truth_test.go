@@ -436,19 +436,20 @@ func TestDocsMatchMinimalErrorKeys(t *testing.T) {
 }
 
 // TestChangelogRecordsEveryEpicFix defends epic 14 T6: each of T1 to T4 has a
-// Fixed entry in the active changelog entry, and the file names no issue id or
-// epic number, so a reader gets the change in user terms and no internal
-// reference. After release prep moves the changes out of Unreleased, the active
-// entry is the first dated version below it.
+// Fixed entry in 2.2.0, the release that shipped them, and the file names no
+// issue id or epic number, so a reader gets the change in user terms and no
+// internal reference. The entries are looked up in 2.2.0 by name, not in the
+// first non-empty entry, so a later Unreleased note does not fail this check.
 func TestChangelogRecordsEveryEpicFix(t *testing.T) {
 	log := readRepoFile(t, "CHANGELOG.md")
 	for _, bad := range regexp.MustCompile(`\bEST-\d+\b|\bepic [0-9]+\b`).FindAllString(log, -1) {
 		t.Errorf("CHANGELOG.md names %q; a changelog entry describes the change to a user, not the issue or epic behind it", bad)
 	}
 
-	name, entry := activeChangelogEntry(log)
-	if name == "" {
-		t.Fatal("CHANGELOG.md has no active Unreleased or dated version entry")
+	const name = "2.2.0"
+	entry := changelogVersionEntry(log, name)
+	if entry == "" {
+		t.Fatalf("CHANGELOG.md has no %s entry", name)
 	}
 	for _, want := range []struct{ change, probe string }{
 		{"T1", "converts to no Markdown text"},
@@ -460,6 +461,23 @@ func TestChangelogRecordsEveryEpicFix(t *testing.T) {
 			t.Errorf("%s does not record %s (no %q), so a reader cannot learn that change from the changelog", name, want.change, want.probe)
 		}
 	}
+}
+
+// changelogVersionEntry returns the body of the changelog entry whose heading
+// names version, or "" when there is none.
+func changelogVersionEntry(log, version string) string {
+	headings := regexp.MustCompile(`(?m)^## \[([^]]+)\]`).FindAllStringSubmatchIndex(log, -1)
+	for i, heading := range headings {
+		if log[heading[2]:heading[3]] != version {
+			continue
+		}
+		end := len(log)
+		if i+1 < len(headings) {
+			end = headings[i+1][0]
+		}
+		return log[heading[1]:end]
+	}
+	return ""
 }
 
 // activeChangelogEntry returns Unreleased while it has content, or the first

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- `extract-relevant --schema` refuses a schema whose `$schema` is a bare `"#"` (exit 2), instead of reading it as no `$schema`. Only the draft 2020-12 URI ending in `#` is still accepted as that URI.
+
 ## [2.2.0] - 2026-12-03
 
 ### Added
