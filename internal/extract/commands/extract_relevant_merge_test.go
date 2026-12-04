@@ -9,7 +9,7 @@ import (
 // mergeOf merges parts and fails the test on an error.
 func mergeOf(t *testing.T, parts ...string) (string, []schemaConflict) {
 	t.Helper()
-	merged, conflicts, dropped := mergeUnder(t, nil, parts...)
+	merged, conflicts, dropped := mergeUnder(t, "", parts...)
 	if len(dropped) != 0 {
 		t.Fatalf("mergeSchemaParts(%q) dropped %+v with no schema", parts, dropped)
 	}
@@ -113,7 +113,8 @@ func TestSchemaMergeComparesLargeNumbersExactly(t *testing.T) {
 // chunks, and the merge keeps both — `["a"]` then `["a","b"]` joins to
 // `["a","a","b"]`. The merge has no source offsets, so it cannot tell an
 // overlap duplicate from a genuine repeat; dropping it would silently lose a
-// real repeat, which is why keeping it is the documented behaviour.
+// real repeat, which is why keeping it is the documented behaviour unless
+// the property's schema sets uniqueItems (where a repeat is invalid anyway).
 func TestSchemaMergeKeepsTheOverlapDuplicate(t *testing.T) {
 	merged, conflicts := mergeOf(t, `["a"]`, `["a","b"]`)
 	assertMerged(t, merged, `["a","a","b"]`)
@@ -485,5 +486,31 @@ func TestSchemaMergeNoteNamesDropsAndConflicts(t *testing.T) {
 	note = schemaMergeNote([]schemaConflict{{Property: "price"}}, []droppedItems{{"names", 2}})
 	if !strings.Contains(note, "names (2)") || !strings.Contains(note, "1 properties had conflicting values") {
 		t.Errorf("note = %q, want both the drop and the conflict", note)
+	}
+}
+
+// Defends the failure path: a merge that still breaks the schema after the
+// dedupe shows the deduped answer in invalid_output, so its error says what
+// was dropped; otherwise the answer shown differs from the chunks' answers
+// with nothing saying why.
+func TestSchemaMergeThatStillFailsNamesItsDrops(t *testing.T) {
+	const schema = `{"type":"object","properties":{"names":{"type":"array","uniqueItems":true,"maxItems":2}}}`
+	resolved, err := resolveSchema(json.RawMessage(schema))
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousSchema, previousResolved := relevantSchema, relevantResolved
+	relevantSchema, relevantResolved = json.RawMessage(schema), resolved
+	t.Cleanup(func() { relevantSchema, relevantResolved = previousSchema, previousResolved })
+
+	r := chunkedRead{parts: []string{`{"names":["a","b"]}`, `{"names":["b","c"]}`}}
+	mergeSchemaRead(&r)
+	invalid, ok := r.err.(*invalidOutputError)
+	if !ok {
+		t.Fatalf("err = %v, want the merged answer to fail maxItems", r.err)
+	}
+	assertMerged(t, invalid.output, `{"names":["a","b","c"]}`)
+	if !strings.Contains(invalid.Error(), "names (1)") {
+		t.Errorf("error = %q, want it to name the item dropped from names", invalid.Error())
 	}
 }
