@@ -38,6 +38,9 @@ const demoPath = "/docs-page.html"
 // The token benchmark (benchmarks/README.md) measures the same page.
 var defaultPage = filepath.Join("benchmarks", "fixtures", "docs-page.html")
 
+// listen opens serve's listener. A test swaps it for one whose Accept fails.
+var listen = net.Listen
+
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -70,7 +73,7 @@ func serve(addr, page string, stop <-chan struct{}, ready func(net.Addr)) error 
 	if err != nil {
 		return err
 	}
-	listener, err := net.Listen("tcp", addr)
+	listener, err := listen("tcp", addr)
 	if err != nil {
 		return err
 	}
