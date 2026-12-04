@@ -189,8 +189,9 @@ func TestSchemaInvalidThenValidRetriesOnceWithTheErrors(t *testing.T) {
 }
 
 // Defends "never as success": an answer still invalid after the one retry
-// fails the run, exit 1, with the errors and the raw answer in invalid_output
-// and nothing in extracted_parts. Exactly two calls are made and counted.
+// fails the run, exit 1, with the errors and the answer as validated in
+// invalid_output and nothing in extracted_parts. Exactly two calls are made
+// and counted.
 func TestSchemaInvalidTwiceFailsWithInvalidOutput(t *testing.T) {
 	m := newSchemaModel(t, priceInvalid)
 	file := writeTemp(t, "page.txt", "The widget costs 3 dollars.")
@@ -210,7 +211,7 @@ func TestSchemaInvalidTwiceFailsWithInvalidOutput(t *testing.T) {
 		t.Errorf("error = %q, want it to name --schema and the validation error %q", got.Error, priceValidationError(t))
 	}
 	if got.InvalidOutput != priceInvalid {
-		t.Errorf("invalid_output = %q, want the raw answer %q", got.InvalidOutput, priceInvalid)
+		t.Errorf("invalid_output = %q, want the answer as validated %q", got.InvalidOutput, priceInvalid)
 	}
 	if len(got.ExtractedParts) != 0 || got.Total != nil {
 		t.Errorf("extracted_parts = %q, total = %v: an invalid answer was returned as data", got.ExtractedParts, got.Total)
@@ -349,8 +350,8 @@ func TestSchemaRetryPromptFitsTheCap(t *testing.T) {
 }
 
 // Defends a chunked input: a chunk whose answer stays invalid fails the run
-// and is named, its raw answer is in invalid_output, and the other chunks'
-// valid answers are kept beside the error as a partial result.
+// and is named, its answer as validated is in invalid_output, and the other
+// chunks' valid answers are kept beside the error as a partial result.
 func TestSchemaChunkInvalidTwiceFailsTheRun(t *testing.T) {
 	m := newSchemaModel(t, "")
 	m.respond = func(req schemaRequest) string {

@@ -301,7 +301,7 @@ func TestSchemaFailedRunCarriesNoData(t *testing.T) {
 			t.Errorf("%v: a failed run carries %s:\n%s", format, dataKey, out)
 		}
 		if io, _ := doc[ioKey].(string); io != "not json" {
-			t.Errorf("%v: %s = %v, want the raw answer", format, ioKey, doc[ioKey])
+			t.Errorf("%v: %s = %v, want the answer as validated", format, ioKey, doc[ioKey])
 		}
 	}
 }
