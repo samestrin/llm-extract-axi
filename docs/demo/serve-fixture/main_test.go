@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -158,5 +159,38 @@ func TestRunRejectsAnUnknownFlag(t *testing.T) {
 	var out strings.Builder
 	if err := run([]string{"-port", "1"}, &out, make(chan struct{})); err == nil {
 		t.Error("run(-port) = nil, want an error")
+	}
+}
+
+// failingListener is a listener whose Accept always fails with a non-temporary
+// error, so http.Server.Serve returns that error instead of ErrServerClosed.
+type failingListener struct{ err error }
+
+func (l failingListener) Accept() (net.Conn, error) { return nil, l.err }
+func (failingListener) Close() error                { return nil }
+func (failingListener) Addr() net.Addr              { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+
+// Defends the tape against a server that dies while it looks alive: once the
+// listener breaks, serve must return the error so main exits non-zero, rather
+// than returning nil as if it had been stopped on purpose.
+func TestServeReturnsAnAcceptError(t *testing.T) {
+	page := filepath.Join(t.TempDir(), "page.html")
+	if err := os.WriteFile(page, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	acceptErr := errors.New("accept: listener broken")
+	orig := listen
+	t.Cleanup(func() { listen = orig })
+	listen = func(string, string) (net.Listener, error) { return failingListener{err: acceptErr}, nil }
+
+	done := make(chan error, 1)
+	go func() { done <- serve("127.0.0.1:0", page, make(chan struct{}), func(net.Addr) {}) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, acceptErr) {
+			t.Errorf("serve with a failing listener = %v, want %v", err, acceptErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return after Accept failed")
 	}
 }

@@ -9,11 +9,21 @@ import (
 // mergeOf merges parts and fails the test on an error.
 func mergeOf(t *testing.T, parts ...string) (string, []schemaConflict) {
 	t.Helper()
-	merged, conflicts, err := mergeSchemaParts(parts)
+	merged, conflicts, dropped := mergeUnder(t, "", parts...)
+	if len(dropped) != 0 {
+		t.Fatalf("mergeSchemaParts(%q) dropped %+v with no schema", parts, dropped)
+	}
+	return merged, conflicts
+}
+
+// mergeUnder merges parts under schema and fails the test on an error.
+func mergeUnder(t *testing.T, schema string, parts ...string) (string, []schemaConflict, []droppedItems) {
+	t.Helper()
+	merged, conflicts, dropped, err := mergeSchemaParts(parts, json.RawMessage(schema))
 	if err != nil {
 		t.Fatalf("mergeSchemaParts(%q): %v", parts, err)
 	}
-	return merged, conflicts
+	return merged, conflicts, dropped
 }
 
 // assertMerged checks merged holds the JSON value want.
@@ -103,7 +113,8 @@ func TestSchemaMergeComparesLargeNumbersExactly(t *testing.T) {
 // chunks, and the merge keeps both — `["a"]` then `["a","b"]` joins to
 // `["a","a","b"]`. The merge has no source offsets, so it cannot tell an
 // overlap duplicate from a genuine repeat; dropping it would silently lose a
-// real repeat, which is why keeping it is the documented behaviour.
+// real repeat, which is why keeping it is the documented behaviour unless
+// the property's schema sets uniqueItems (where a repeat is invalid anyway).
 func TestSchemaMergeKeepsTheOverlapDuplicate(t *testing.T) {
 	merged, conflicts := mergeOf(t, `["a"]`, `["a","b"]`)
 	assertMerged(t, merged, `["a","a","b"]`)
@@ -141,7 +152,7 @@ func TestSchemaMergeNonObjectRootUsesTheSameRules(t *testing.T) {
 // Defends the merge's own input check: a part that is not JSON is an
 // error, never merged as if it were empty.
 func TestSchemaMergeRefusesAPartThatIsNotJSON(t *testing.T) {
-	if _, _, err := mergeSchemaParts([]string{`{"price":3}`, `not json`}); err == nil {
+	if _, _, _, err := mergeSchemaParts([]string{`{"price":3}`, `not json`}, nil); err == nil {
 		t.Fatal("mergeSchemaParts accepted a part that is not JSON")
 	}
 }
@@ -273,5 +284,233 @@ func TestSchemaMergeThatBreaksMaxItemsFails(t *testing.T) {
 		if _, ok := got["total"]; ok {
 			t.Errorf("%v: a failed merge reports a total, as a success would", format)
 		}
+	}
+}
+
+// schemaChunksFor is the chunking a --schema run uses for content under
+// schema and contextText: the header carries the schema and leaves room for
+// the retry's feedback. schema must be compact, as the run sends it.
+func schemaChunksFor(t *testing.T, content, contextText, schema string) []string {
+	t.Helper()
+	previous := relevantSchema
+	relevantSchema = json.RawMessage(schema)
+	defer func() { relevantSchema = previous }()
+	chunks, err := chunkContent(content, len(relevantPromptHeader(contextText))+schemaFeedbackBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return chunks
+}
+
+// overlapParagraph is the id of the last paragraph of chunks[0] that chunks[1]
+// also holds: one paragraph inside the overlap.
+func overlapParagraph(t *testing.T, chunks []string) string {
+	t.Helper()
+	if len(chunks) != 2 {
+		t.Fatalf("%d chunks, want the fake run to have exactly 2", len(chunks))
+	}
+	paragraphs := strings.Split(strings.TrimSpace(chunks[0]), "\n\n")
+	for i := len(paragraphs) - 1; i >= 0; i-- {
+		id, _, _ := strings.Cut(paragraphs[i], " ")
+		if strings.Contains(chunks[1], id+" ") {
+			return id
+		}
+	}
+	t.Fatal("the two chunks share no whole paragraph")
+	return ""
+}
+
+// uniqueNamesSchema forbids a repeated name, so a merge that keeps an
+// overlap duplicate breaks it.
+const uniqueNamesSchema = `{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"},"uniqueItems":true}}}`
+
+// Defends row 8fd73ed11fdd4014: chunks overlap, so an item in the overlap is
+// extracted by both chunks and the array join keeps it twice. Under
+// uniqueItems that merged answer fails validation and a correct extraction
+// exits 1. The run must succeed with the item once.
+func TestSchemaChunkedRunUniqueItemsKeepsAnOverlapItemOnce(t *testing.T) {
+	doc := paragraphDoc(400)
+	item := overlapParagraph(t, schemaChunksFor(t, doc, "names", uniqueNamesSchema))
+	m := newSchemaModel(t, "")
+	m.respond = func(req schemaRequest) string {
+		if strings.Contains(req.message("user"), item+" ") {
+			return `{"names":["` + item + `"]}`
+		}
+		return `{"names":[]}`
+	}
+	file := writeTemp(t, "big.txt", doc)
+
+	code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "names", "--schema", uniqueNamesSchema, "--json")
+	sent := m.sent()
+	if len(sent) != 2 {
+		t.Fatalf("%d requests, want one for each of two chunks", len(sent))
+	}
+	for i, req := range sent {
+		if !strings.Contains(req.message("user"), item+" ") {
+			t.Fatalf("request %d does not hold %s; the item is not in the overlap", i+1, item)
+		}
+	}
+	if code != 0 {
+		t.Fatalf("exit %d, want the overlap duplicate not to fail a correct extraction:\n%s", code, out)
+	}
+	got := schemaRunResult(t, out)
+	if len(got.ExtractedParts) != 1 {
+		t.Fatalf("extracted_parts = %q, want the one merged answer", got.ExtractedParts)
+	}
+	assertMerged(t, got.ExtractedParts[0], `{"names":["`+item+`"]}`)
+	if got.Error != "" || got.InvalidOutput != "" {
+		t.Errorf("error = %q, invalid_output = %q on a valid merge", got.Error, got.InvalidOutput)
+	}
+	// The merge changed the answer, so it says so: never silently.
+	if !strings.Contains(got.Message, "dropped") || !strings.Contains(got.Message, "names (1)") {
+		t.Errorf("message = %q, want it to name names and the 1 item dropped", got.Message)
+	}
+	if len(got.Conflicts) != 0 {
+		t.Errorf("conflicts = %+v, want none: a dropped duplicate is not a conflict", got.Conflicts)
+	}
+}
+
+// Defends the relaxed per-chunk check, and is the evidence that closes row
+// 1d6f8cbc971e46e7: a chunk is validated against the schema with required
+// dropped, not the whole schema, so a required non-nullable field only one
+// chunk holds does not fail the other chunk. The merged answer still meets
+// the whole schema. Re-tightening the per-chunk check turns this red.
+func TestSchemaChunkedRunRequiredFieldInOneChunkSucceeds(t *testing.T) {
+	const schema = `{"type":"object","properties":{"seller":{"type":"string"}},"required":["seller"]}`
+	doc := paragraphDoc(400)
+	if n := len(schemaChunksFor(t, doc, "seller", schema)); n != 2 {
+		t.Fatalf("%d chunks, want the fake run to have exactly 2", n)
+	}
+	m := newSchemaModel(t, "")
+	m.respond = chunkAnswer(`{}`, `{"seller":"Acme"}`)
+	file := writeTemp(t, "big.txt", doc)
+
+	code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "seller", "--schema", schema, "--json")
+	if code != 0 {
+		t.Fatalf("exit %d, want the chunk without seller to pass its relaxed check:\n%s", code, out)
+	}
+	sent := m.sent()
+	if len(sent) != 2 {
+		t.Fatalf("%d requests, want one for each of two chunks and no retry", len(sent))
+	}
+	for _, req := range sent {
+		assertSchemaRequest(t, req, schema)
+	}
+	got := schemaRunResult(t, out)
+	if len(got.ExtractedParts) != 1 {
+		t.Fatalf("extracted_parts = %q, want the one merged answer", got.ExtractedParts)
+	}
+	assertMerged(t, got.ExtractedParts[0], `{"seller":"Acme"}`)
+	if got.Error != "" || got.InvalidOutput != "" {
+		t.Errorf("error = %q, invalid_output = %q on a complete merge", got.Error, got.InvalidOutput)
+	}
+}
+
+// uniqueTagsSchema sets uniqueItems on names and people but not on tags, and
+// sets it false on ids.
+const uniqueTagsSchema = `{"type":"object","properties":{` +
+	`"names":{"type":"array","uniqueItems":true},` +
+	`"people":{"type":"array","uniqueItems":true},` +
+	`"tags":{"type":"array"},` +
+	`"ids":{"type":"array","uniqueItems":false}}}`
+
+// Defends the uniqueItems dedupe: an item equal to one an earlier chunk gave
+// is dropped, so an overlap duplicate cannot fail a correct extraction, and
+// every drop is counted for the note. Items stay in chunk order.
+func TestSchemaMergeDropsAnEarlierChunksItemUnderUniqueItems(t *testing.T) {
+	merged, conflicts, dropped := mergeUnder(t, uniqueTagsSchema,
+		`{"names":["a","b"]}`, `{"names":["b","c"]}`, `{"names":["c","a","d"]}`)
+	assertMerged(t, merged, `{"names":["a","b","c","d"]}`)
+	if len(conflicts) != 0 {
+		t.Errorf("conflicts = %+v, want none: a dropped duplicate is not a conflict", conflicts)
+	}
+	if len(dropped) != 1 || dropped[0] != (droppedItems{property: "names", count: 3}) {
+		t.Errorf("dropped = %+v, want names with 3", dropped)
+	}
+}
+
+// Defends the scope of the dedupe: a property whose schema does not set
+// uniqueItems true keeps every item, a real repeat included, and nothing is
+// reported dropped.
+func TestSchemaMergeKeepsEqualItemsWithoutUniqueItems(t *testing.T) {
+	merged, _, dropped := mergeUnder(t, uniqueTagsSchema,
+		`{"tags":["a"],"ids":[1],"other":["x"]}`, `{"tags":["a"],"ids":[1],"other":["x"]}`)
+	assertMerged(t, merged, `{"tags":["a","a"],"ids":[1,1],"other":["x","x"]}`)
+	if len(dropped) != 0 {
+		t.Errorf("dropped = %+v, want none without uniqueItems", dropped)
+	}
+	// A schema that is not an object of properties dedupes nothing.
+	for _, schema := range []string{`true`, `{"properties":{"tags":true}}`, `{"properties":{"tags":{"uniqueItems":"yes"}}}`} {
+		merged, _, dropped = mergeUnder(t, schema, `{"tags":["a"]}`, `{"tags":["a"]}`)
+		assertMerged(t, merged, `{"tags":["a","a"]}`)
+		if len(dropped) != 0 {
+			t.Errorf("schema %s: dropped = %+v, want none", schema, dropped)
+		}
+	}
+}
+
+// Defends equality as uniqueItems judges it: two objects that differ only
+// in key order and spacing are the same item and the later one is dropped,
+// while two integers a float64 cannot tell apart are different and both kept.
+func TestSchemaMergeUniqueItemsComparesDecoded(t *testing.T) {
+	merged, _, dropped := mergeUnder(t, uniqueTagsSchema,
+		`{"people":[{"name":"A","city":"Oslo"}],"names":[9007199254740993]}`,
+		`{"people":[ { "city" : "Oslo", "name" : "A" } ],"names":[9007199254740992]}`)
+	assertMerged(t, merged, `{"people":[{"name":"A","city":"Oslo"}],"names":[9007199254740993,9007199254740992]}`)
+	if len(dropped) != 1 || dropped[0] != (droppedItems{property: "people", count: 1}) {
+		t.Errorf("dropped = %+v, want people with 1", dropped)
+	}
+}
+
+// Defends the earlier-chunk rule: a repeat inside one chunk's answer is the
+// model's own, not an overlap duplicate, so the merge keeps it and the
+// validation reports it.
+func TestSchemaMergeKeepsARepeatWithinOneChunk(t *testing.T) {
+	merged, _, dropped := mergeUnder(t, uniqueTagsSchema, `{"names":["a","a"]}`, `{"names":["b"]}`)
+	assertMerged(t, merged, `{"names":["a","a","b"]}`)
+	if len(dropped) != 0 {
+		t.Errorf("dropped = %+v, want none: both repeats came from chunk 1", dropped)
+	}
+}
+
+// Defends the note: it names each property and its dropped count, and when
+// there are conflicts too it carries both, so neither hides the other.
+func TestSchemaMergeNoteNamesDropsAndConflicts(t *testing.T) {
+	if note := schemaMergeNote(nil, nil); note != "" {
+		t.Errorf("note = %q, want none when the merge changed nothing", note)
+	}
+	note := schemaMergeNote(nil, []droppedItems{{"names", 2}, {"people", 1}})
+	if !strings.Contains(note, "uniqueItems") || !strings.Contains(note, "names (2), people (1)") || strings.Contains(note, "conflict") {
+		t.Errorf("note = %q, want names (2) and people (1) dropped under uniqueItems", note)
+	}
+	note = schemaMergeNote([]schemaConflict{{Property: "price"}}, []droppedItems{{"names", 2}})
+	if !strings.Contains(note, "names (2)") || !strings.Contains(note, "1 properties had conflicting values") {
+		t.Errorf("note = %q, want both the drop and the conflict", note)
+	}
+}
+
+// Defends the failure path: a merge that still breaks the schema after the
+// dedupe shows the deduped answer in invalid_output, so its error says what
+// was dropped; otherwise the answer shown differs from the chunks' answers
+// with nothing saying why.
+func TestSchemaMergeThatStillFailsNamesItsDrops(t *testing.T) {
+	const schema = `{"type":"object","properties":{"names":{"type":"array","uniqueItems":true,"maxItems":2}}}`
+	resolved, err := resolveSchema(json.RawMessage(schema))
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousSchema, previousResolved := relevantSchema, relevantResolved
+	relevantSchema, relevantResolved = json.RawMessage(schema), resolved
+	t.Cleanup(func() { relevantSchema, relevantResolved = previousSchema, previousResolved })
+
+	r := chunkedRead{parts: []string{`{"names":["a","b"]}`, `{"names":["b","c"]}`}}
+	mergeSchemaRead(&r)
+	invalid, ok := r.err.(*invalidOutputError)
+	if !ok {
+		t.Fatalf("err = %v, want the merged answer to fail maxItems", r.err)
+	}
+	assertMerged(t, invalid.output, `{"names":["a","b","c"]}`)
+	if !strings.Contains(invalid.Error(), "names (1)") {
+		t.Errorf("error = %q, want it to name the item dropped from names", invalid.Error())
 	}
 }
