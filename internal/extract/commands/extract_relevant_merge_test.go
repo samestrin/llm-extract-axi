@@ -275,3 +275,121 @@ func TestSchemaMergeThatBreaksMaxItemsFails(t *testing.T) {
 		}
 	}
 }
+
+// schemaChunksFor is the chunking a --schema run uses for content under
+// schema and contextText: the header carries the schema and leaves room for
+// the retry's feedback. schema must be compact, as the run sends it.
+func schemaChunksFor(t *testing.T, content, contextText, schema string) []string {
+	t.Helper()
+	previous := relevantSchema
+	relevantSchema = json.RawMessage(schema)
+	defer func() { relevantSchema = previous }()
+	chunks, err := chunkContent(content, len(relevantPromptHeader(contextText))+schemaFeedbackBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return chunks
+}
+
+// overlapParagraph is the id of the last paragraph of chunks[0] that chunks[1]
+// also holds: one paragraph inside the overlap.
+func overlapParagraph(t *testing.T, chunks []string) string {
+	t.Helper()
+	if len(chunks) != 2 {
+		t.Fatalf("%d chunks, want the fake run to have exactly 2", len(chunks))
+	}
+	paragraphs := strings.Split(strings.TrimSpace(chunks[0]), "\n\n")
+	for i := len(paragraphs) - 1; i >= 0; i-- {
+		id, _, _ := strings.Cut(paragraphs[i], " ")
+		if strings.Contains(chunks[1], id+" ") {
+			return id
+		}
+	}
+	t.Fatal("the two chunks share no whole paragraph")
+	return ""
+}
+
+// uniqueNamesSchema forbids a repeated name, so a merge that keeps an
+// overlap duplicate breaks it.
+const uniqueNamesSchema = `{"type":"object","properties":{"names":{"type":"array","items":{"type":"string"},"uniqueItems":true}}}`
+
+// Defends row 8fd73ed11fdd4014: chunks overlap, so an item in the overlap is
+// extracted by both chunks and the array join keeps it twice. Under
+// uniqueItems that merged answer fails validation and a correct extraction
+// exits 1. The run must succeed with the item once.
+func TestSchemaChunkedRunUniqueItemsKeepsAnOverlapItemOnce(t *testing.T) {
+	// TODO(epic 24 T2): remove this skip. The test fails on main b2e8f12 with
+	// exit 1 and invalid_output {"names":["p000277","p000277"]}; T2's dedupe
+	// under uniqueItems is what makes it pass. The skip keeps CI green until
+	// then and must go in the same PR as that fix.
+	t.Skip("fails until epic 24 T2 dedupes overlap items under uniqueItems (row 8fd73ed11fdd4014)")
+
+	doc := paragraphDoc(400)
+	item := overlapParagraph(t, schemaChunksFor(t, doc, "names", uniqueNamesSchema))
+	m := newSchemaModel(t, "")
+	m.respond = func(req schemaRequest) string {
+		if strings.Contains(req.message("user"), item+" ") {
+			return `{"names":["` + item + `"]}`
+		}
+		return `{"names":[]}`
+	}
+	file := writeTemp(t, "big.txt", doc)
+
+	code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "names", "--schema", uniqueNamesSchema, "--json")
+	sent := m.sent()
+	if len(sent) != 2 {
+		t.Fatalf("%d requests, want one for each of two chunks", len(sent))
+	}
+	for i, req := range sent {
+		if !strings.Contains(req.message("user"), item+" ") {
+			t.Fatalf("request %d does not hold %s; the item is not in the overlap", i+1, item)
+		}
+	}
+	if code != 0 {
+		t.Fatalf("exit %d, want the overlap duplicate not to fail a correct extraction:\n%s", code, out)
+	}
+	got := schemaRunResult(t, out)
+	if len(got.ExtractedParts) != 1 {
+		t.Fatalf("extracted_parts = %q, want the one merged answer", got.ExtractedParts)
+	}
+	assertMerged(t, got.ExtractedParts[0], `{"names":["`+item+`"]}`)
+	if got.Error != "" || got.InvalidOutput != "" {
+		t.Errorf("error = %q, invalid_output = %q on a valid merge", got.Error, got.InvalidOutput)
+	}
+}
+
+// Defends the relaxed per-chunk check, and is the evidence that closes row
+// 1d6f8cbc971e46e7: a chunk is validated against the schema with required
+// dropped, not the whole schema, so a required non-nullable field only one
+// chunk holds does not fail the other chunk. The merged answer still meets
+// the whole schema. Re-tightening the per-chunk check turns this red.
+func TestSchemaChunkedRunRequiredFieldInOneChunkSucceeds(t *testing.T) {
+	const schema = `{"type":"object","properties":{"seller":{"type":"string"}},"required":["seller"]}`
+	doc := paragraphDoc(400)
+	if n := len(schemaChunksFor(t, doc, "seller", schema)); n != 2 {
+		t.Fatalf("%d chunks, want the fake run to have exactly 2", n)
+	}
+	m := newSchemaModel(t, "")
+	m.respond = chunkAnswer(`{}`, `{"seller":"Acme"}`)
+	file := writeTemp(t, "big.txt", doc)
+
+	code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "seller", "--schema", schema, "--json")
+	if code != 0 {
+		t.Fatalf("exit %d, want the chunk without seller to pass its relaxed check:\n%s", code, out)
+	}
+	sent := m.sent()
+	if len(sent) != 2 {
+		t.Fatalf("%d requests, want one for each of two chunks and no retry", len(sent))
+	}
+	for _, req := range sent {
+		assertSchemaRequest(t, req, schema)
+	}
+	got := schemaRunResult(t, out)
+	if len(got.ExtractedParts) != 1 {
+		t.Fatalf("extracted_parts = %q, want the one merged answer", got.ExtractedParts)
+	}
+	assertMerged(t, got.ExtractedParts[0], `{"seller":"Acme"}`)
+	if got.Error != "" || got.InvalidOutput != "" {
+		t.Errorf("error = %q, invalid_output = %q on a complete merge", got.Error, got.InvalidOutput)
+	}
+}
