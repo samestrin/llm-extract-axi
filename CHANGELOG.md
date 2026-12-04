@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- `extract-relevant --schema` on a chunked input no longer fails a correct extraction just because the chunks' overlap made two chunks give the same array item: for a top-level property whose own schema sets `uniqueItems`, the merge drops an item equal to one an earlier chunk gave and reports each property and its dropped count in `message`; a repeat within one chunk's own answer is kept, and a property without `uniqueItems` keeps every item, as before. A merge that still fails the schema after the drops names them in the `invalid_output` error.
 - `extract-relevant --schema` refuses a schema whose `$schema` is a bare `"#"` (exit 2), instead of reading it as no `$schema`. Only the draft 2020-12 URI ending in `#` is still accepted as that URI.
 
 ## [2.2.0] - 2026-12-03
