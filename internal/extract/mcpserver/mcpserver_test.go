@@ -78,6 +78,8 @@ func TestBuildMapsArguments(t *testing.T) {
 			[]string{"fetch", "--", "--output=/tmp/pwned"}},
 		{"extract_links", `{"url":"http://x","context":"c","timeout":3}`,
 			[]string{"extract-links", "--url", "http://x", "--context", "c", "--timeout", "3"}},
+		{"extract_links", `{"url":"http://x","context":"c","max_links":7}`,
+			[]string{"extract-links", "--url", "http://x", "--context", "c", "--max-links", "7"}},
 		{"extract_relevant", `{"path":"p","context":"c","concurrency":4}`,
 			[]string{"extract-relevant", "--path", "p", "--context", "c", "--concurrency", "4"}},
 		// Epic 13 T5: schema passes through unchanged, inline JSON or file
@@ -135,6 +137,23 @@ func TestFetchToolOffersOutputAndFields(t *testing.T) {
 		return
 	}
 	t.Fatal("no fetch tool")
+}
+
+// Defends the extract-links recovery path: truncated AXI help names a raised
+// --max-links, so the MCP schema must expose the matching integer argument.
+func TestExtractLinksToolOffersMaxLinks(t *testing.T) {
+	for _, tl := range tools {
+		if tl.name != "extract_links" {
+			continue
+		}
+		props, _ := tl.schema["properties"].(map[string]any)
+		property, ok := props["max_links"].(map[string]any)
+		if !ok || property["type"] != "integer" {
+			t.Errorf("extract_links max_links is not an integer property: %v", props["max_links"])
+		}
+		return
+	}
+	t.Fatal("no extract_links tool")
 }
 
 // Defends Epic 22 T1: a truncated extract-relevant result's help[] names a
