@@ -984,6 +984,7 @@ func TestPromptBatchSkipsCredentialWildcardMatches(t *testing.T) {
 		"a.md":             "plain a",
 		"b.md":             "plain b",
 		".env":             "SECRET=env",
+		"prod.env":         "SECRET=prodenv",
 		"credentials.json": "SECRET=json",
 	} {
 		if err := os.WriteFile(filepath.Join(src, name), []byte(body), 0o644); err != nil {
@@ -992,14 +993,15 @@ func TestPromptBatchSkipsCredentialWildcardMatches(t *testing.T) {
 	}
 	tpl := writePromptTemplate(t, root, "[[CONTENT]]")
 
+	// Guarded first, so the SECRET scan below covers every read attempt.
 	code, out, _ := runPromptCmd(t, "prompt", "--template", tpl, "--glob", filepath.Join(src, "*"), "--output-dir", filepath.Join(root, "out"), "--json")
 	b := decodePromptBatchResult(t, out)
-	if code != 0 || b.TotalFiles != 4 || b.ProcessedFiles != 2 || b.SkippedFiles != 2 {
-		t.Fatalf("the guarded glob run did not process two and skip two (exit %d):\n%s", code, out)
+	if code != 0 || b.TotalFiles != 5 || b.ProcessedFiles != 2 || b.SkippedFiles != 3 {
+		t.Fatalf("the guarded glob run did not process two and skip three (exit %d):\n%s", code, out)
 	}
 	for _, r := range b.Results {
 		switch filepath.Base(r.File) {
-		case ".env", "credentials.json":
+		case ".env", "prod.env", "credentials.json":
 			if r.Status != "skipped" || r.Error == "" {
 				t.Errorf("the guarded match %s is not a skipped row with a reason: %+v", r.File, r)
 			}
@@ -1015,11 +1017,20 @@ func TestPromptBatchSkipsCredentialWildcardMatches(t *testing.T) {
 		}
 	}
 
-	// A wildcard inside --files is guarded the same way.
+	// A wildcard inside --files is guarded the same way, prod.env included.
 	code, out, _ = runPromptCmd(t, "prompt", "--template", tpl, "--files", filepath.Join(src, "*"), "--output-dir", filepath.Join(root, "out2"), "--json")
 	b = decodePromptBatchResult(t, out)
-	if code != 0 || b.ProcessedFiles != 2 || b.SkippedFiles != 2 {
+	if code != 0 || b.ProcessedFiles != 2 || b.SkippedFiles != 3 {
 		t.Fatalf("a wildcard --files entry is not guarded like --glob (exit %d):\n%s", code, out)
+	}
+	prodEnvSkipped := false
+	for _, r := range b.Results {
+		if filepath.Base(r.File) == "prod.env" {
+			prodEnvSkipped = r.Status == "skipped" && r.Error != ""
+		}
+	}
+	if !prodEnvSkipped {
+		t.Fatalf("a *.env wildcard match is not a skipped row with a reason:\n%s", out)
 	}
 	for _, seen := range calls() {
 		if strings.Contains(seen.User, "SECRET") {
@@ -1035,8 +1046,19 @@ func TestPromptBatchSkipsCredentialWildcardMatches(t *testing.T) {
 		t.Fatalf("an all-skipped glob did not fail naming the skips (exit %d):\n%s", code, out)
 	}
 
-	// An explicitly named file keeps today's behaviour: the caller chose it.
+	// An explicitly named *.env file keeps today's behaviour too.
 	before := len(calls())
+	code, out, _ = runPromptCmd(t, "prompt", "--template", tpl, "--files", filepath.Join(src, "prod.env"), "--output-dir", filepath.Join(root, "out5"), "--json")
+	b = decodePromptBatchResult(t, out)
+	if code != 0 || b.ProcessedFiles != 1 || b.SkippedFiles != 0 {
+		t.Fatalf("an explicitly named .env file was not read (exit %d):\n%s", code, out)
+	}
+	if seen := calls(); len(seen) != before+1 || !strings.Contains(seen[len(seen)-1].User, "SECRET=prodenv") {
+		t.Fatalf("the explicitly named prod.env did not reach the model: %+v", seen)
+	}
+
+	// An explicitly named dotfile keeps today's behaviour: the caller chose it.
+	before = len(calls())
 	code, out, _ = runPromptCmd(t, "prompt", "--template", tpl, "--files", filepath.Join(src, ".env"), "--output-dir", filepath.Join(root, "out3"), "--json")
 	b = decodePromptBatchResult(t, out)
 	if code != 0 || b.ProcessedFiles != 1 || b.SkippedFiles != 0 {

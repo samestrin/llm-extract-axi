@@ -761,7 +761,7 @@ func runPromptBatch(cmd *cobra.Command, config *llmapi.APIConfig, client *llmapi
 		batch.Results = append(batch.Results, fileRes)
 	}
 	if batch.ProcessedFiles == 0 && batch.FailedFiles == 0 && batch.SkippedFiles > 0 {
-		batch.Error = fmt.Sprintf("no files to process: all %d matched files were skipped as dotfiles or credential-named files; name a file explicitly in --files to read it", batch.SkippedFiles)
+		batch.Error = fmt.Sprintf("no files to process: all %d matched files were skipped as dotfiles, .env files or credential-named files; name a file explicitly in --files to read it", batch.SkippedFiles)
 	}
 
 	if batch.FailedFiles > 0 {
@@ -857,14 +857,17 @@ func promptBatchFiles() ([]promptBatchEntry, error) {
 }
 
 // wildcardNameSkip reports why a wildcard or glob match is not sent to the
-// model, or "" to read it: a dotfile, or a name shaped like a credential.
-// It mirrors the name rules extract-relevant's directory runs apply
-// (isCredentialName); a file named explicitly in --files is never guarded.
+// model, or "" to read it: a dotfile, an *.env file, or a name shaped like a
+// credential. It mirrors the name rules extract-relevant's directory runs
+// apply (isCredentialName plus the .env suffix the text-extension list
+// refuses); a file named explicitly in --files is never guarded.
 func wildcardNameSkip(path string) string {
 	name := filepath.Base(path)
 	switch {
 	case strings.HasPrefix(name, "."):
 		return "dotfile"
+	case strings.EqualFold(filepath.Ext(name), ".env"):
+		return "env file"
 	case isCredentialName(name):
 		return "credential-named file"
 	}
