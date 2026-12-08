@@ -19,11 +19,11 @@ CI runs the same checks on `main`; a release is never built from a commit whose 
 `docs/demo/llm-extract.gif` records `llm-extract --version`, `llm-extract extract-links --axi` and `llm-extract extract-links --fields href,score --plain`. Re-render it when any of those commands, their output, or the fixture they run against (`benchmarks/fixtures/docs-page.html`) changed since the GIF was last rendered, and when the version line in the GIF would name an older release.
 
 ```bash
-make build
-vhs docs/demo/llm-extract.tape
+./docs/demo/render.sh
 ```
 
-- [ ] `vhs` is installed with `ttyd` and `ffmpeg` (see `docs/demo/README.md`).
+The script exits non-zero when `vhs`, `ttyd` or `ffmpeg` is missing, or when the "JetBrains Mono" font the tape sets is not installed — vhs would otherwise record the demo in a silent serif fallback. It builds the binary the tape runs and renders from the repository root (see `docs/demo/README.md`).
+
 - [ ] The render finishes and the session is under 30 seconds.
 - [ ] Every command in it succeeds; no error text in the recording.
 - [ ] `docs/demo/llm-extract.gif` is committed with the tape change.
