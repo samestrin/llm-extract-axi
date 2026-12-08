@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/PuerkitoBio/goquery"
+	goaxi "github.com/samestrin/go-axi"
 
 	"github.com/samestrin/llm-extract-axi/v2/pkg/output"
 )
@@ -1073,5 +1076,158 @@ func TestExtractLinksAXIFieldsSelection(t *testing.T) {
 	}
 	if !strings.Contains(out, "links[1]{href,text}:") {
 		t.Errorf("--axi columns are not exactly href,text:\n%s", out)
+	}
+}
+
+func smallLinksPage(t *testing.T, n int) string {
+	t.Helper()
+	var page strings.Builder
+	page.WriteString("<html><body>")
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&page, `<p><a href="/%03d">link %d</a></p>`, i, i)
+	}
+	page.WriteString("</body></html>")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(page.String()))
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// Defends --max-links as a caller-controlled count bound: lowering and raising
+// it must change the actual prompt, not just the result's truncation wording.
+func TestExtractLinksMaxLinksControlsRankingPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		pageLinks int
+		maxLinks  int
+	}{
+		{name: "lower", pageLinks: 12, maxLinks: 5},
+		{name: "raise", pageLinks: 120, maxLinks: 120},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model, prompts := promptRecorder(t, `{"rankings":[]}`)
+			pointExtractRelevantAt(t, model)
+			code, out, stderr := runCLI(t, "extract-links", "--url", smallLinksPage(t, tc.pageLinks), "--context", "c", "--max-links", fmt.Sprint(tc.maxLinks), "--json")
+			if code != 0 || stderr != "" {
+				t.Fatalf("exit %d, stderr %q:\n%s", code, stderr, out)
+			}
+			sent := prompts()
+			if len(sent) != 1 {
+				t.Fatalf("model calls = %d, want 1", len(sent))
+			}
+			if got := strings.Count(sent[0], `"index":`); got != tc.maxLinks {
+				t.Errorf("prompt holds %d links, want %d", got, tc.maxLinks)
+			}
+			var result ExtractLinksResult
+			if err := json.Unmarshal([]byte(out), &result); err != nil {
+				t.Fatal(err)
+			}
+			if result.Total == nil || *result.Total != tc.maxLinks {
+				t.Errorf("ranked total = %v, want %d", result.Total, tc.maxLinks)
+			}
+		})
+	}
+}
+
+// Defends the 25,000-byte hard bound when --max-links is raised: the prompt
+// must contain fewer than N links and the result must name the byte cut.
+func TestExtractLinksMaxLinksKeepsPromptByteCap(t *testing.T) {
+	model, prompts := promptRecorder(t, `{"rankings":[]}`)
+	pointExtractRelevantAt(t, model)
+	const maxLinks = 120
+	code, out, _ := runCLI(t, "extract-links", "--url", manyLinksPage(t, maxLinks), "--context", "c", "--max-links", fmt.Sprint(maxLinks), "--json")
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	sent := prompts()
+	if len(sent) != 1 {
+		t.Fatalf("model calls = %d, want 1", len(sent))
+	}
+	if got := strings.Count(sent[0], `"index":`); got >= maxLinks {
+		t.Errorf("prompt holds %d links despite the byte cap, want fewer than %d", got, maxLinks)
+	}
+	var result ExtractLinksResult
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(result.Truncated, "25000 bytes") {
+		t.Errorf("truncation note does not name the byte cut: %q", result.Truncated)
+	}
+}
+
+// Defends fail-fast validation: bad --max-links values and --max-links without
+// --context are usage errors before either the page fetch or a model call.
+func TestExtractLinksMaxLinksUsageErrorsDoNoWork(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{name: "zero", args: []string{"--max-links", "0", "--context", "c"}, want: []string{"--max-links"}},
+		{name: "without context", args: []string{"--max-links", "5"}, want: []string{"--max-links", "--context"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fetches atomic.Int64
+			page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fetches.Add(1)
+			}))
+			t.Cleanup(page.Close)
+			model, prompts := promptRecorder(t, `{"rankings":[]}`)
+			pointExtractRelevantAt(t, model)
+			args := append([]string{"extract-links", "--url", page.URL, "--plain"}, tc.args...)
+			code, out, stderr := runCLI(t, args...)
+			if code != 2 {
+				t.Errorf("exit = %d, want 2:\n%s", code, out)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(out, want) {
+					t.Errorf("error does not name %s: %q", want, out)
+				}
+			}
+			if stderr != "" {
+				t.Errorf("stderr = %q", stderr)
+			}
+			if fetches.Load() != 0 || len(prompts()) != 0 {
+				t.Errorf("usage error did work: %d fetches, %d model calls", fetches.Load(), len(prompts()))
+			}
+		})
+	}
+}
+
+// Defends the flag's compatibility default and the truncated AXI next step:
+// 250 links exceed the default 100, whose help must offer only a raised count
+// bound while leaving the byte cap hard.
+func TestExtractLinksMaxLinksDefaultAndAXIHelp(t *testing.T) {
+	cmd := newExtractLinksCmd()
+	flag := cmd.Flag("max-links")
+	if flag == nil {
+		t.Fatal("expected --max-links flag")
+	}
+	if flag.DefValue != "100" {
+		t.Errorf("default --max-links = %s, want 100", flag.DefValue)
+	}
+
+	model, _ := promptRecorder(t, `{"rankings":[]}`)
+	pointExtractRelevantAt(t, model)
+	code, out, _ := runCLI(t, "extract-links", "--url", smallLinksPage(t, 250), "--context", "c", "--axi")
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	doc, err := goaxi.Decode(strings.NewReader(out))
+	if err != nil {
+		t.Fatalf("not TOON: %v\n%s", err, out)
+	}
+	payload := doc.(map[string]any)
+	if truncated, _ := payload["truncated"].(string); !strings.Contains(truncated, "100 of 250") {
+		t.Errorf("truncation does not name found and ranked counts: %q", truncated)
+	}
+	help, _ := payload["help"].([]any)
+	joined := fmt.Sprint(help...)
+	if !strings.Contains(joined, "--max-links 200") {
+		t.Errorf("help[] does not name a raised --max-links: %v", help)
+	}
+	if !strings.Contains(joined, "25000-byte prompt cap still applies") {
+		t.Errorf("help[] does not keep the byte cap explicit: %v", help)
 	}
 }
