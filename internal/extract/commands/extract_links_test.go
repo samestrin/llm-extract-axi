@@ -1231,3 +1231,40 @@ func TestExtractLinksMaxLinksDefaultAndAXIHelp(t *testing.T) {
 		t.Errorf("help[] does not keep the byte cap explicit: %v", help)
 	}
 }
+
+// Defends the byte-only truncation next step: raising --max-links cannot help
+// when the count bound did not cut, so help[] must not suggest that retry.
+func TestExtractLinksMaxLinksHelpOmitsCountRaiseForByteOnlyCut(t *testing.T) {
+	var page strings.Builder
+	page.WriteString("<html><body>")
+	for i := 0; i < 3; i++ {
+		fmt.Fprintf(&page, `<a href="/%d/%s">link %d</a>`, i, strings.Repeat("x", 12000), i)
+	}
+	page.WriteString("</body></html>")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(page.String()))
+	}))
+	t.Cleanup(srv.Close)
+
+	model, _ := promptRecorder(t, `{"rankings":[]}`)
+	pointExtractRelevantAt(t, model)
+	code, out, _ := runCLI(t, "extract-links", "--url", srv.URL, "--context", "c", "--axi")
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	doc, err := goaxi.Decode(strings.NewReader(out))
+	if err != nil {
+		t.Fatalf("not TOON: %v\n%s", err, out)
+	}
+	payload := doc.(map[string]any)
+	if truncated, _ := payload["truncated"].(string); !strings.Contains(truncated, "25000 bytes") {
+		t.Fatalf("test did not exercise the byte cut: %q", truncated)
+	}
+	if total := fmt.Sprint(payload["total"]); total != "3" {
+		t.Fatalf("found links = %s, want 3 below the default count bound", total)
+	}
+	help, _ := payload["help"].([]any)
+	if joined := fmt.Sprint(help...); strings.Contains(joined, "--max-links") {
+		t.Errorf("byte-only cut suggests an ineffective count raise: %v", help)
+	}
+}
