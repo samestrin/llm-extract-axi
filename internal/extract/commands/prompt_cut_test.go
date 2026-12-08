@@ -124,7 +124,7 @@ func TestRankLinksCutsPromptOnARuneBoundary(t *testing.T) {
 			resetModelUse()
 			links := []LinkInfo{{Href: "https://example.com/" + strings.Repeat("a", pad), Text: strings.Repeat(ch, maxLinksPromptBytes/len(ch)+10)}}
 
-			if _, err := rankLinksWithLLM(context.Background(), links, "c", 30); err != nil {
+			if _, err := rankLinksWithLLM(context.Background(), links, "c", 30, maxRankedLinks); err != nil {
 				t.Fatalf("%q pad %d: rankLinksWithLLM: %v", ch, pad, err)
 			}
 			if llmPromptsCut.Load() != 1 {
