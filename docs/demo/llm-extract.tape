@@ -2,8 +2,7 @@
 #
 # Render it from the repository root:
 #
-#     make build
-#     vhs docs/demo/llm-extract.tape
+#     ./docs/demo/render.sh
 #
 # It writes docs/demo/llm-extract.gif, which is committed, and the session runs
 # in under 30 seconds. No outside host is contacted: the hidden setup below

@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- `docs/demo/render.sh` renders the demo GIF in one step: it exits non-zero with a clear message when `vhs`, `ttyd` or `ffmpeg` is missing or when the "JetBrains Mono" font the tape sets is not installed (vhs would otherwise silently record in a serif fallback font), then builds the binary the tape runs and renders the tape; the release checklist and the demo README now tell the reader to run it instead of `vhs` directly.
 - The MCP `extract_relevant` tool takes `max_chunks` and passes it to the CLI as `--max-chunks`, and the MCP `fetch` tool takes `max_bytes` and passes it as `--max-bytes`, so a truncated result or a body over the size cap can be re-run with the raised bound over MCP.
 
 ### Fixed

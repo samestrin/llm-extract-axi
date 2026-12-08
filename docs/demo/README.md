@@ -22,21 +22,23 @@ The fixture has 50 links. Printed in full, `extract-links` scrolls the screen se
 
 ## Render it
 
-Requires `vhs`, which records through `ttyd` and `ffmpeg`:
+Requires `vhs`, which records through `ttyd` and `ffmpeg`, and the "JetBrains Mono" font the tape sets:
 
 ```bash
 # macOS
 brew install vhs ttyd ffmpeg
+brew install --cask font-jetbrains-mono
 # Debian/Ubuntu
-sudo apt install ttyd ffmpeg && go install github.com/charmbracelet/vhs@latest
+sudo apt install ttyd ffmpeg fonts-jetbrains-mono && go install github.com/charmbracelet/vhs@latest
 ```
 
 Then, from the repository root:
 
 ```bash
-make build
-vhs docs/demo/llm-extract.tape
+./docs/demo/render.sh
 ```
+
+The script checks that `vhs`, `ttyd` and `ffmpeg` are on PATH and that fontconfig lists "JetBrains Mono" before recording. That last check exists because vhs does not fail on a missing font: it silently records in a serif fallback, and a demo GIF was shipped that way. The script then runs `make build` and renders the tape, so `llm-extract` in the recording is the binary just built.
 
 That rewrites `docs/demo/llm-extract.gif`. Commit it with the tape change. The session is under 30 seconds; if a change pushes it past that, trim a `Sleep`, not a command.
 
