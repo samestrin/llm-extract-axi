@@ -1,6 +1,7 @@
 package fetch
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // These tests port llm-tools' FlareSolverr behaviour (main at 7802edf,
@@ -194,6 +197,39 @@ func TestFlareSolverrRetriesFailedRender(t *testing.T) {
 	}
 	if res.Err != nil || string(res.Body) != "<html><body>REAL CONTENT</body></html>" {
 		t.Errorf("got err=%v body %q, want the good render", res.Err, res.Body)
+	}
+}
+
+// Defends Fetch's existing FlareSolverr retry behaviour: its per-attempt
+// client timeout also wraps context.DeadlineExceeded, but the background caller
+// context is still live, so the next render attempt must run.
+func TestFlareSolverrClientTimeoutRetries(t *testing.T) {
+	var hits atomic.Int32
+	flare := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) == 1 {
+			select {
+			case <-time.After(32 * time.Second):
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"status":"ok","message":"","solution":{"url":"https://target/","status":200,"response":"RETRY-OK"}}`)
+	}))
+	defer flare.Close()
+
+	cfg := ladderConfig()
+	cfg.Timeout = 1
+	cfg.MaxRetries = 1
+	cfg.FlareSolverrURL = flare.URL
+	f := New(cfg)
+	f.sleep = func(context.Context, int) error { return nil }
+	res := f.Fetch("https://target/", ViaFlareSolverr)
+	if res.Err != nil || string(res.Body) != "RETRY-OK" {
+		t.Fatalf("FlareSolverr client timeout was not retried: %+v", res)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Errorf("FlareSolverr hits = %d, want 2", got)
 	}
 }
 

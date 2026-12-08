@@ -3,6 +3,7 @@ package fetch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -78,33 +79,82 @@ func TestFetchContextCancelDoesNotEscalate(t *testing.T) {
 	}
 }
 
-// Defends cancellation during backoff: the retry sleep observes the request
-// context and the next attempt is never made after cancellation.
+// Defends the production retry timer: cancellation during the first 500 ms
+// backoff returns before that timer fires, and the next attempt is never made.
 func TestFetchContextCancelInterruptsRetrySleep(t *testing.T) {
 	var hits atomic.Int32
+	responded := make(chan struct{})
+	var respondOnce sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		w.WriteHeader(http.StatusInternalServerError)
+		respondOnce.Do(func() { close(responded) })
 	}))
 	defer srv.Close()
-	sleeping := make(chan struct{})
-	var sleepOnce sync.Once
 	f := New(&Config{Timeout: 30, MaxRetries: 2})
-	f.sleep = func(ctx context.Context, attempt int) error {
-		sleepOnce.Do(func() { close(sleeping) })
-		<-ctx.Done()
-		return ctx.Err()
-	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	resultC := make(chan *Result, 1)
 	go func() { resultC <- f.FetchContext(ctx, srv.URL, ViaDirect) }()
-	awaitCancelSignal(t, sleeping)
+	awaitCancelSignal(t, responded)
+	// Let the client consume the complete 500 response and enter its real sleep.
+	time.Sleep(100 * time.Millisecond)
 	cancel()
-	res := awaitCancelResult(t, resultC)
+	res := awaitCancelResultWithin(t, resultC, 400*time.Millisecond)
 	assertCancelledResult(t, res, TierDirect)
 	if got := hits.Load(); got != 1 {
 		t.Errorf("request retried after cancelled backoff: %d hits", got)
+	}
+}
+
+// Defends FlareSolverr's backoff error path: a cancellation returned by the
+// sleep is the final cause, not discarded before another render is attempted.
+func TestFetchContextCancelInterruptsFlareSolverrRetrySleep(t *testing.T) {
+	var hits atomic.Int32
+	flare := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{"status":"ok","solution":{"status":200,"response":"ERR_NO_SUPPORTED_PROXIES"}}`))
+	}))
+	defer flare.Close()
+	sleeping := make(chan struct{})
+	var sleepOnce sync.Once
+	sleepErr := fmt.Errorf("backoff stopped: %w", context.Canceled)
+	f := New(&Config{Timeout: 30, MaxRetries: 2, FlareSolverrURL: flare.URL})
+	f.sleep = func(ctx context.Context, attempt int) error {
+		sleepOnce.Do(func() { close(sleeping) })
+		<-ctx.Done()
+		return sleepErr
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	resultC := make(chan *Result, 1)
+	go func() { resultC <- f.FetchContext(ctx, "http://target.invalid/", ViaFlareSolverr) }()
+	awaitCancelSignal(t, sleeping)
+	cancel()
+	res := awaitCancelResult(t, resultC)
+	assertCancelledResult(t, res, TierFlareSolverr)
+	if !errors.Is(res.Err, sleepErr) {
+		t.Errorf("backoff error was discarded: %v", res.Err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Errorf("render retried after cancelled backoff: %d hits", got)
+	}
+}
+
+// Defends pre-cancelled calls: no request is sent and the result preserves the
+// selected tier as well as the caller's cancellation cause.
+func TestFetchContextPreCancelledDoesNotSendRequest(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res := New(&Config{Timeout: 30}).FetchContext(ctx, srv.URL, ViaDirect)
+	assertCancelledResult(t, res, TierDirect)
+	if got := hits.Load(); got != 0 {
+		t.Errorf("pre-cancelled context sent %d requests", got)
 	}
 }
 
@@ -141,11 +191,16 @@ func awaitCancelSignal(t *testing.T, signal <-chan struct{}) {
 
 func awaitCancelResult(t *testing.T, resultC <-chan *Result) *Result {
 	t.Helper()
+	return awaitCancelResultWithin(t, resultC, cancelPatience)
+}
+
+func awaitCancelResultWithin(t *testing.T, resultC <-chan *Result, patience time.Duration) *Result {
+	t.Helper()
 	select {
 	case res := <-resultC:
 		return res
-	case <-time.After(cancelPatience):
-		t.Fatal("cancelled fetch did not return within 5 seconds")
+	case <-time.After(patience):
+		t.Fatalf("cancelled fetch did not return within %s", patience)
 		return nil
 	}
 }

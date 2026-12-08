@@ -8,7 +8,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // The tests in this file port llm-tools' fetch ladder tests (main at 7802edf):
@@ -399,6 +401,42 @@ func TestLadderDoHTTPRetriesOn5xx(t *testing.T) {
 	}
 	if res.Status != http.StatusBadGateway || res.Err == nil {
 		t.Errorf("got status=%d err=%v, want 502 and an error", res.Status, res.Err)
+	}
+}
+
+// Defends Fetch's existing per-attempt timeout behaviour: a client timeout is
+// retried and can still escalate to the proxy because the caller's background
+// context itself has not expired.
+func TestLadderClientTimeoutRetriesAndEscalatesToProxy(t *testing.T) {
+	var directHits int32
+	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&directHits, 1)
+		select {
+		case <-time.After(1500 * time.Millisecond):
+			_, _ = fmt.Fprint(w, "late")
+		case <-r.Context().Done():
+		}
+	}))
+	defer direct.Close()
+	var proxyHits int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&proxyHits, 1)
+		_, _ = fmt.Fprint(w, "proxy-ok")
+	}))
+	defer proxy.Close()
+
+	cfg := &Config{Timeout: 1, MaxRetries: 2, ProxyURL: proxy.URL}
+	f := New(cfg)
+	f.sleep = func(context.Context, int) error { return nil }
+	res := f.Fetch(direct.URL, ViaAuto)
+	if res.Err != nil || res.Tier != TierProxy || string(res.Body) != "proxy-ok" {
+		t.Fatalf("client timeout did not retain retry-and-escalate behaviour: %+v", res)
+	}
+	if got := atomic.LoadInt32(&directHits); got != 3 {
+		t.Errorf("direct hits = %d, want 3 (initial + 2 retries)", got)
+	}
+	if got := atomic.LoadInt32(&proxyHits); got != 1 {
+		t.Errorf("proxy hits = %d, want 1", got)
 	}
 }
 
