@@ -382,37 +382,13 @@ func failedRankingTruncation(found, maxLinks int) string {
 }
 
 // fetchAndExtractLinks fetches a URL and extracts all links with ranking. The
-// request runs under ctx, so a cancelled run stops it; the client timeout
-// still bounds a single fetch.
+// request runs under ctx, so a cancelled run stops every fetch tier.
 func fetchAndExtractLinks(ctx context.Context, targetURL string, timeout int) ([]LinkInfo, error) {
-	client := &http.Client{
-		Timeout: time.Duration(timeout) * time.Second,
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	req.Header.Set("User-Agent", "llm-extract/1.0 (extract-links)")
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.7")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch URL: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP error: %s", resp.Status)
-	}
-
-	body, err := readCappedBody(resp.Body)
+	res, err := fetchCommandPage(ctx, targetURL, timeout, "llm-extract/1.0 (extract-links)")
 	if err != nil {
 		return nil, err
 	}
-
-	return extractLinksFromHTML(bytes.NewReader(body), targetURL)
+	return extractLinksFromHTML(bytes.NewReader(res.Body), targetURL)
 }
 
 // extractLinksFromHTML parses HTML and extracts links with context and scoring
