@@ -3,6 +3,7 @@ package commands
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -319,6 +320,77 @@ func probeFetchUserAgent(t *testing.T) {
 	}
 }
 
+// probeFetchProxyURL proves FETCH_PROXY_URL routes a blocked fetch through
+// the proxy: a 429 on the direct tier comes back as the proxy's page with
+// tier proxy.
+func probeFetchProxyURL(t *testing.T) {
+	target := pageServer(t, http.StatusTooManyRequests, "rate limited")
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, "VIAPROXY")
+	}))
+	t.Cleanup(proxy.Close)
+
+	t.Setenv("FETCH_PROXY_URL", proxy.URL)
+	code, out, stderr := runCLI(t, "fetch", target.URL, "--plain")
+	if code != 0 || out != "VIAPROXY" {
+		t.Errorf("a blocked fetch under FETCH_PROXY_URL exited %d with %q, want the proxy's page: %s", code, out, stderr)
+	}
+}
+
+// probeFetchFlareSolverrURL proves FETCH_FLARESOLVERR_URL renders a challenge
+// page: the 403 interstitial comes back as the renderer's body.
+func probeFetchFlareSolverrURL(t *testing.T) {
+	target := pageServer(t, http.StatusForbidden, "<title>Just a moment...</title>")
+	flareHit := false
+	flare := flareJSONStub(t, &flareHit, "RENDERED")
+	t.Cleanup(flare.Close)
+
+	t.Setenv("FETCH_FLARESOLVERR_URL", flare.URL)
+	code, out, stderr := runCLI(t, "fetch", target.URL, "--plain")
+	if code != 0 || out != "RENDERED" {
+		t.Errorf("a challenge page under FETCH_FLARESOLVERR_URL exited %d with %q, want the render: %s", code, out, stderr)
+	}
+	if !flareHit {
+		t.Error("FETCH_FLARESOLVERR_URL did not reach the renderer")
+	}
+}
+
+// probeFetchFlareSolverrProxyURL proves FETCH_FLARESOLVERR_PROXY_URL routes
+// only the render: FlareSolverr receives it as the proxy for the browser,
+// with the credentials split into the separate fields.
+func probeFetchFlareSolverrProxyURL(t *testing.T) {
+	var got flarePayload
+	flare := capturingFlareStub(t, &got)
+	t.Cleanup(flare.Close)
+
+	t.Setenv("FETCH_FLARESOLVERR_URL", flare.URL)
+	t.Setenv("FETCH_FLARESOLVERR_PROXY_URL", "http://user:pass@relay:8899")
+	if code, _, stderr := runCLI(t, "fetch", "https://probe.target/", "--via", "flaresolverr"); code != 0 || stderr != "" {
+		t.Fatalf("forced render exited %d: %s", code, stderr)
+	}
+	if got.Proxy == nil || got.Proxy.URL != "http://relay:8899" || got.Proxy.Username != "user" || got.Proxy.Password != "pass" {
+		t.Errorf("FETCH_FLARESOLVERR_PROXY_URL did not reach the render as split fields: %+v", got.Proxy)
+	}
+}
+
+// probeFetchFlareSolverrNoProxy proves FETCH_FLARESOLVERR_NO_PROXY=1 keeps the
+// render direct even with a proxy configured.
+func probeFetchFlareSolverrNoProxy(t *testing.T) {
+	var got flarePayload
+	flare := capturingFlareStub(t, &got)
+	t.Cleanup(flare.Close)
+
+	t.Setenv("FETCH_FLARESOLVERR_URL", flare.URL)
+	t.Setenv("FETCH_PROXY_URL", "http://user:pass@proxy:80")
+	t.Setenv("FETCH_FLARESOLVERR_NO_PROXY", "1")
+	if code, _, stderr := runCLI(t, "fetch", "https://probe.target/", "--via", "flaresolverr"); code != 0 || stderr != "" {
+		t.Fatalf("forced render exited %d: %s", code, stderr)
+	}
+	if got.Proxy != nil {
+		t.Errorf("FETCH_FLARESOLVERR_NO_PROXY=1 still sent a render proxy: %+v", got.Proxy)
+	}
+}
+
 // TestReadmeConfigurationEnvVarsAreRead defends the Configuration table: every
 // environment variable it names must change what a run does. Each probe sets
 // the variable, drives the real command tree through run against a fake
@@ -332,14 +404,18 @@ func probeFetchUserAgent(t *testing.T) {
 // the documented variable stopped working (release gate F1).
 func TestReadmeConfigurationEnvVarsAreRead(t *testing.T) {
 	probes := map[string]func(*testing.T){
-		"OPENAI_API_KEY":    func(t *testing.T) { probeAPIKey(t, "OPENAI_API_KEY", "sk-openai-probe") },
-		"ANTHROPIC_API_KEY": func(t *testing.T) { probeAPIKey(t, "ANTHROPIC_API_KEY", "sk-anthropic-probe") },
-		"OPENAI_BASE_URL":   probeBaseURL,
-		"OPENAI_MODEL":      probeModel,
-		"FETCH_MAX_BYTES":   probeFetchMaxBytes,
-		"FETCH_TIMEOUT":     probeFetchTimeout,
-		"FETCH_MAX_RETRIES": probeFetchMaxRetries,
-		"FETCH_USER_AGENT":  probeFetchUserAgent,
+		"OPENAI_API_KEY":               func(t *testing.T) { probeAPIKey(t, "OPENAI_API_KEY", "sk-openai-probe") },
+		"ANTHROPIC_API_KEY":            func(t *testing.T) { probeAPIKey(t, "ANTHROPIC_API_KEY", "sk-anthropic-probe") },
+		"OPENAI_BASE_URL":              probeBaseURL,
+		"OPENAI_MODEL":                 probeModel,
+		"FETCH_MAX_BYTES":              probeFetchMaxBytes,
+		"FETCH_TIMEOUT":                probeFetchTimeout,
+		"FETCH_MAX_RETRIES":            probeFetchMaxRetries,
+		"FETCH_USER_AGENT":             probeFetchUserAgent,
+		"FETCH_PROXY_URL":              probeFetchProxyURL,
+		"FETCH_FLARESOLVERR_URL":       probeFetchFlareSolverrURL,
+		"FETCH_FLARESOLVERR_PROXY_URL": probeFetchFlareSolverrProxyURL,
+		"FETCH_FLARESOLVERR_NO_PROXY":  probeFetchFlareSolverrNoProxy,
 	}
 	names := readmeConfigEnvVars(t)
 	for _, n := range names {

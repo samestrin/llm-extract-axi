@@ -1,8 +1,10 @@
-// Package fetch downloads a URL with a plain HTTP GET (the direct tier).
+// Package fetch downloads a URL through a fallback ladder: a plain HTTP GET
+// first, then a rotating HTTP proxy on IP-level blocks, then FlareSolverr on
+// Cloudflare/JS challenge pages.
 //
-// It ports the direct tier of llm-tools' fetch. The proxy and FlareSolverr
-// tiers are not ported, so a page that needs a browser cannot be fetched here:
-// it is reported as ErrChallenge, never returned as an empty or partial body.
+// It ports the ladder from llm-tools' fetch (main at 7802edf). The llm-extract
+// rules stand on top of it: a failed fetch is an error, never an empty or
+// partial result, and a body over the size cap is an error, not a truncation.
 package fetch
 
 import (
@@ -28,11 +30,24 @@ const (
 	DefaultMaxBodyBytes = 16 << 20 // 16 MiB
 )
 
-// Tier identifies which path produced a result. Only the direct tier exists.
+// Tier identifies which path produced a result.
 type Tier string
 
-// TierDirect is a plain HTTP GET.
-const TierDirect Tier = "direct"
+// The tiers of the ladder: a plain HTTP GET, a rotating HTTP proxy, and the
+// FlareSolverr headless-browser renderer.
+const (
+	TierDirect       Tier = "direct"
+	TierProxy        Tier = "proxy"
+	TierFlareSolverr Tier = "flaresolverr"
+)
+
+// Via selects how Fetch routes a request.
+const (
+	ViaAuto         = "auto"         // the full fallback ladder (default)
+	ViaDirect       = "direct"       // the direct tier only
+	ViaProxy        = "proxy"        // force the rotating proxy
+	ViaFlareSolverr = "flaresolverr" // force the renderer
+)
 
 // ErrChallenge marks a Cloudflare or JavaScript interstitial that only a
 // browser can pass.
@@ -43,7 +58,9 @@ var ErrChallenge = errors.New("page needs a browser (challenge page)")
 // body and told it is the whole page.
 var ErrTooLarge = errors.New("response body exceeds size cap")
 
-// Config controls a Fetcher.
+// Config controls a Fetcher. An empty ProxyURL / FlareSolverrURL disables
+// that tier: with neither set, Fetch is a plain direct GET, exactly as it
+// was before the ladder existed.
 type Config struct {
 	Timeout    int // seconds per attempt; <= 0 means DefaultTimeout
 	MaxRetries int // retries on transport errors and 5xx
@@ -52,10 +69,28 @@ type Config struct {
 	// cap is an ErrTooLarge error, not a truncated success. <= 0 means
 	// DefaultMaxBodyBytes.
 	MaxBodyBytes int
+	// ProxyURL is the rotating HTTP proxy gateway. IP rotation is the
+	// gateway's job (one URL, a fresh IP per request). Empty disables the
+	// proxy tier.
+	ProxyURL string
+	// FlareSolverrURL is the FlareSolverr endpoint. Empty disables the
+	// renderer tier.
+	FlareSolverrURL string
+	// FlareSolverrProxyURL is a proxy used only for the FlareSolverr render.
+	// When empty the render falls back to ProxyURL. Credentials in either URL
+	// are sent to FlareSolverr as separate username/password fields (see
+	// newFlareProxy).
+	FlareSolverrProxyURL string
+	// FlareSolverrNoProxy keeps the FlareSolverr render direct even when a
+	// proxy is configured (it saves metered proxy bandwidth on sites that do
+	// not block FlareSolverr's own IP).
+	FlareSolverrNoProxy bool
 }
 
-// LoadConfig reads FETCH_TIMEOUT, FETCH_MAX_RETRIES, FETCH_USER_AGENT and
-// FETCH_MAX_BYTES. A value that is missing or not usable keeps its default.
+// LoadConfig reads FETCH_TIMEOUT, FETCH_MAX_RETRIES, FETCH_USER_AGENT,
+// FETCH_MAX_BYTES, FETCH_PROXY_URL, FETCH_FLARESOLVERR_URL,
+// FETCH_FLARESOLVERR_PROXY_URL and FETCH_FLARESOLVERR_NO_PROXY. A value that
+// is missing or not usable keeps its default.
 func LoadConfig() *Config {
 	c := &Config{Timeout: DefaultTimeout, MaxRetries: DefaultMaxRetries, UserAgent: DefaultUserAgent, MaxBodyBytes: DefaultMaxBodyBytes}
 	if n, err := strconv.Atoi(os.Getenv("FETCH_TIMEOUT")); err == nil && n > 0 {
@@ -70,7 +105,21 @@ func LoadConfig() *Config {
 	if n, err := strconv.Atoi(os.Getenv("FETCH_MAX_BYTES")); err == nil && n > 0 {
 		c.MaxBodyBytes = n
 	}
+	c.ProxyURL = os.Getenv("FETCH_PROXY_URL")
+	c.FlareSolverrURL = os.Getenv("FETCH_FLARESOLVERR_URL")
+	c.FlareSolverrProxyURL = os.Getenv("FETCH_FLARESOLVERR_PROXY_URL")
+	c.FlareSolverrNoProxy = getEnvBool("FETCH_FLARESOLVERR_NO_PROXY")
 	return c
+}
+
+// getEnvBool reads a boolean env var: 1/true/yes/on, case-insensitive, are
+// true; anything else is false.
+func getEnvBool(key string) bool {
+	switch strings.ToLower(os.Getenv(key)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 // Result is the outcome of a fetch. When Err is non-nil the fetch failed and
@@ -111,11 +160,15 @@ var strongChallengeMarkers = []string{
 	"please wait for verification",
 }
 
-// Fetcher performs direct fetches for a Config.
+// Fetcher runs the fallback ladder for a Config.
 type Fetcher struct {
 	cfg *Config
 	// sleep waits before retry number attempt+1; replaced in tests.
 	sleep func(attempt int)
+	// newProxyClient builds the proxy-tier client; replaced in tests to
+	// inject a transport whose errors quote the proxy URL, which Go's own
+	// client errors never do.
+	newProxyClient func(proxyURL string, timeout time.Duration) (*http.Client, error)
 }
 
 // New builds a Fetcher. A nil cfg loads configuration from the environment.
@@ -125,7 +178,7 @@ func New(cfg *Config) *Fetcher {
 	}
 	return &Fetcher{cfg: cfg, sleep: func(attempt int) {
 		time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
-	}}
+	}, newProxyClient: proxyClient}
 }
 
 func (f *Fetcher) timeout() time.Duration {
@@ -145,18 +198,110 @@ func (f *Fetcher) maxBytes() int {
 	return f.cfg.MaxBodyBytes
 }
 
-// Fetch retrieves rawURL with a direct GET. Transport errors and 5xx are
-// retried up to MaxRetries; a challenge page and 4xx are final. Any result that
-// is not a 2xx page carries a non-nil Err.
-func (f *Fetcher) Fetch(rawURL string) *Result {
-	client := &http.Client{Timeout: f.timeout()}
+// failureKind drives the fallback ladder.
+type failureKind int
+
+const (
+	kindOK        failureKind = iota // good response — stop
+	kindBlocked                      // IP-level block — escalate to the proxy
+	kindChallenge                    // Cloudflare/JS challenge — escalate to FlareSolverr
+	kindTerminal                     // do not escalate (404, 401, 410, over the cap, ...)
+)
+
+// Fetch retrieves rawURL with the routing mode via (see the Via constants).
+//
+// ViaAuto runs the failure-type-routed ladder, as in llm-tools:
+//
+//	direct ──403/429/5xx/conn──▶ proxy ──JS challenge──▶ flaresolverr
+//	       ──JS challenge───────────────────────────────▶ flaresolverr
+//
+// ViaDirect, ViaProxy and ViaFlareSolverr force exactly that single tier; a
+// forced tier whose endpoint is unconfigured returns an error result naming
+// where the URL comes from. With neither proxy nor FlareSolverr configured,
+// ViaAuto is exactly the direct GET: every escalation branch is skipped.
+func (f *Fetcher) Fetch(rawURL string, via string) *Result {
+	switch via {
+	case ViaDirect:
+		return f.attemptDirect(rawURL)
+	case ViaProxy:
+		if f.cfg.ProxyURL == "" {
+			return &Result{URL: rawURL, Tier: TierProxy, Err: errors.New("--via proxy requires a proxy URL (FETCH_PROXY_URL or --proxy)")}
+		}
+		return f.attemptProxy(rawURL)
+	case ViaFlareSolverr:
+		if f.cfg.FlareSolverrURL == "" {
+			return &Result{URL: rawURL, Tier: TierFlareSolverr, Err: errors.New("--via flaresolverr requires a FlareSolverr URL (FETCH_FLARESOLVERR_URL or --flaresolverr)")}
+		}
+		return f.attemptFlareSolverrRetry(rawURL)
+	}
+
+	// ViaAuto (and any unspecified value): the full ladder.
+	res := f.attemptDirect(rawURL)
+
+	switch classify(res) {
+	case kindOK, kindTerminal:
+		return res
+
+	case kindChallenge:
+		if f.cfg.FlareSolverrURL != "" {
+			return f.attemptFlareSolverrRetry(rawURL)
+		}
+		return res
+
+	case kindBlocked:
+		if f.cfg.ProxyURL != "" {
+			pres := f.attemptProxy(rawURL)
+			switch classify(pres) {
+			case kindOK, kindTerminal:
+				return pres
+			case kindChallenge:
+				if f.cfg.FlareSolverrURL != "" {
+					return f.attemptFlareSolverrRetry(rawURL)
+				}
+				return pres
+			}
+			res = pres // still blocked after the proxy
+		}
+		// Last resort: a renderer can sometimes pass where raw IPs are blocked.
+		if f.cfg.FlareSolverrURL != "" {
+			return f.attemptFlareSolverrRetry(rawURL)
+		}
+		return res
+	}
+
+	return res
+}
+
+func (f *Fetcher) attemptDirect(rawURL string) *Result {
+	return f.doHTTP(&http.Client{Timeout: f.timeout()}, rawURL, TierDirect)
+}
+
+func (f *Fetcher) attemptProxy(rawURL string) *Result {
+	client, err := f.newProxyClient(f.cfg.ProxyURL, f.timeout())
+	if err != nil {
+		// Never wrap the parse error: url.Parse echoes the raw URL, which can
+		// carry the proxy credentials. The message names where the URL came
+		// from, and nothing else.
+		return &Result{URL: rawURL, Tier: TierProxy, Err: errors.New("invalid proxy URL (check FETCH_PROXY_URL / --proxy)")}
+	}
+	res := f.doHTTP(client, rawURL, TierProxy)
+	// A transport error through the proxy can echo URLs in its text; keep the
+	// wrapped error for errors.Is but print a credential-free message.
+	res.Err = f.redactErr(res.Err)
+	return res
+}
+
+// doHTTP runs a single HTTP tier with retries on transport errors and 5xx
+// responses. 4xx and 2xx are final for the tier, and so is a challenge page
+// (the tier cannot pass it) and a body over the cap.
+func (f *Fetcher) doHTTP(client *http.Client, rawURL string, tier Tier) *Result {
 	// A negative MaxRetries still makes one attempt; without the clamp the loop
 	// would never run and Fetch would return a nil Result.
 	retries := max(f.cfg.MaxRetries, 0)
 	var res *Result
 	for attempt := 0; attempt <= retries; attempt++ {
-		res = f.once(client, rawURL)
-		if res.Err == nil || errors.Is(res.Err, ErrChallenge) || (res.Status > 0 && res.Status < 500) {
+		res = f.doHTTPOnce(client, rawURL, tier)
+		if res.Err == nil || errors.Is(res.Err, ErrChallenge) || errors.Is(res.Err, ErrTooLarge) || (res.Status > 0 && res.Status < 500) {
 			return res
 		}
 		if attempt < retries {
@@ -166,8 +311,8 @@ func (f *Fetcher) Fetch(rawURL string) *Result {
 	return res
 }
 
-func (f *Fetcher) once(client *http.Client, rawURL string) *Result {
-	res := &Result{URL: rawURL, Tier: TierDirect}
+func (f *Fetcher) doHTTPOnce(client *http.Client, rawURL string, tier Tier) *Result {
+	res := &Result{URL: rawURL, Tier: tier}
 
 	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -241,6 +386,33 @@ func statusError(r *Result) error {
 		}
 	}
 	return fmt.Errorf("HTTP %d %s", r.Status, http.StatusText(r.Status))
+}
+
+// classify maps a finished direct/proxy result to the failure kind that
+// drives the ladder. It reads the result after statusError, so a challenge
+// page is already ErrChallenge and a plain block is the bare status error.
+func classify(r *Result) failureKind {
+	if r.Err == nil {
+		return kindOK
+	}
+	if errors.Is(r.Err, ErrChallenge) {
+		return kindChallenge
+	}
+	// A 2xx that still failed is over the size cap: the same page through
+	// another egress is the same size, so never escalate.
+	if r.Status >= 200 && r.Status < 300 {
+		return kindTerminal
+	}
+	// No response came back: a transport failure a different egress may fix.
+	if r.Status == 0 {
+		return kindBlocked
+	}
+	switch {
+	case r.Status == http.StatusForbidden, r.Status == http.StatusTooManyRequests, r.Status >= 500:
+		return kindBlocked
+	default:
+		return kindTerminal // 401, 404, 410, ...
+	}
 }
 
 func isChallengeBody(body []byte, markers []string) bool {

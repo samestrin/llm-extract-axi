@@ -49,6 +49,14 @@ var (
 	fetchHead      int
 	fetchFull      bool
 	fetchFields    string
+
+	// fetchVia and the four tier flags port the llm-tools fetch ladder.
+	fetchVia                 string
+	fetchNoFallback          bool
+	fetchProxy               string
+	fetchFlareSolverr        string
+	fetchFlareSolverrProxy   string
+	fetchFlareSolverrNoProxy bool
 )
 
 // fetchFieldNames are the envelope fields --fields selects from, in envelope
@@ -145,8 +153,10 @@ const (
 func newFetchCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "fetch <url>",
-		Short: "Download a URL with a direct HTTP GET",
-		Long: `Download a URL with a direct HTTP GET and print what came back.
+		Short: "Download a URL with a direct HTTP GET, or the proxy and FlareSolverr fallback tiers",
+		Long: `Download a URL and print what came back. With no proxy or FlareSolverr
+configured this is a direct HTTP GET; with a tier configured, a fallback
+ladder routes around blocks (see ROUTING below).
 
 The default output is a TOON document: the URL, status, content type, the
 size of the whole body in bytes, and the first 4096 bytes of the body, cut on
@@ -181,15 +191,38 @@ the reason and a help[] line naming --format markdown; it is never an empty
 body.
 
 A failed fetch exits non-zero and says why. So does a page that needs a
-browser (a Cloudflare or JavaScript challenge page): this command cannot pass
-one, and says so instead of printing the challenge page.
+browser (a Cloudflare or JavaScript challenge page) when no FlareSolverr
+endpoint is configured: the command says so instead of printing the challenge
+page.
+
+ROUTING (--via) — the fallback ladder ported from llm-tools:
+  auto          Direct HTTP first; on an IP-level block (403/429/5xx or a
+                connection failure) a rotating HTTP proxy, then FlareSolverr
+                on a Cloudflare/JS challenge page (default)
+  direct        Direct tier only (same as --no-fallback)
+  proxy         Force the rotating proxy
+  flaresolverr  Force the FlareSolverr renderer
+
+--via proxy or --via flaresolverr without the matching URL is a usage error
+(exit 2) naming the missing env var or flag. The result's tier field says
+which tier served the page. Proxy credentials (user:pass in the proxy URL)
+are never printed; for the FlareSolverr render they are sent to FlareSolverr
+as separate username and password fields, because a browser rejects a proxy
+URL that carries them.
 
 Configuration is read from environment variables (flags override them):
 
-  FETCH_TIMEOUT       Per-attempt timeout in seconds (default 30)
-  FETCH_MAX_RETRIES   Retries on connection errors and 5xx (default 2)
-  FETCH_USER_AGENT    Override the request User-Agent
-  FETCH_MAX_BYTES     Maximum response body size in bytes (default 16777216)
+  FETCH_TIMEOUT                 Per-attempt timeout in seconds (default 30)
+  FETCH_MAX_RETRIES             Retries on connection errors and 5xx (default 2)
+  FETCH_USER_AGENT              Override the request User-Agent
+  FETCH_MAX_BYTES               Maximum response body size in bytes (default 16777216)
+  FETCH_PROXY_URL               Rotating proxy gateway, e.g. http://user:pass@host:port
+  FETCH_FLARESOLVERR_URL        FlareSolverr endpoint, e.g. http://localhost:8191
+  FETCH_FLARESOLVERR_PROXY_URL  Proxy for the FlareSolverr render only
+  FETCH_FLARESOLVERR_NO_PROXY   Keep the render direct (1/true/yes/on)
+
+With neither proxy nor FlareSolverr configured, auto is a plain direct GET,
+exactly as before.
 
 A response body larger than the cap is an error, never a truncated page.
 
@@ -201,7 +234,10 @@ Examples:
   llm-extract fetch https://go.dev/doc/ --fields status,bytes,truncated --json
 
   # Save the whole body (text or not) to a file
-  llm-extract fetch https://go.dev/doc/ --output page.html`,
+  llm-extract fetch https://go.dev/doc/ --output page.html
+
+  # Force the FlareSolverr renderer on a challenge page
+  llm-extract fetch https://example.com/ --via flaresolverr --flaresolverr http://localhost:8191`,
 		// Marked as a usage error: cobra's own wording carries no usage
 		// marker, so a missing or extra URL exited 1, as if a retry could help.
 		Args: func(cmd *cobra.Command, args []string) error {
@@ -222,6 +258,12 @@ Examples:
 	cmd.Flags().IntVar(&fetchHead, "head", defaultHead, "Print the first N bytes of the body, cut on a character boundary")
 	cmd.Flags().BoolVar(&fetchFull, "full", false, "Print the whole body; cannot be used with --head or --output")
 	cmd.Flags().StringVar(&fetchFields, "fields", "", "Comma-separated envelope fields to print: url,final_url,status,tier,format,content_type,bytes,source_bytes,truncated,title,byline,output,body,help (default all)")
+	cmd.Flags().StringVar(&fetchVia, "via", fetch.ViaAuto, "Routing: auto, direct, proxy, or flaresolverr")
+	cmd.Flags().BoolVar(&fetchNoFallback, "no-fallback", false, "Direct fetch only (alias for --via direct)")
+	cmd.Flags().StringVar(&fetchProxy, "proxy", "", "Rotating proxy URL (overrides FETCH_PROXY_URL)")
+	cmd.Flags().StringVar(&fetchFlareSolverr, "flaresolverr", "", "FlareSolverr endpoint (overrides FETCH_FLARESOLVERR_URL)")
+	cmd.Flags().StringVar(&fetchFlareSolverrProxy, "flaresolverr-proxy", "", "Proxy for the FlareSolverr render only; credentials in the URL are forwarded to FlareSolverr (overrides FETCH_FLARESOLVERR_PROXY_URL)")
+	cmd.Flags().BoolVar(&fetchFlareSolverrNoProxy, "flaresolverr-no-proxy", false, "Keep the FlareSolverr render direct even when a proxy is configured")
 	return cmd
 }
 
@@ -292,8 +334,40 @@ func runFetch(cmd *cobra.Command, args []string) error {
 	if cmd.Flags().Changed("max-bytes") {
 		cfg.MaxBodyBytes = fetchMaxBytes
 	}
+	if fetchProxy != "" {
+		cfg.ProxyURL = fetchProxy
+	}
+	if fetchFlareSolverr != "" {
+		cfg.FlareSolverrURL = fetchFlareSolverr
+	}
+	if fetchFlareSolverrProxy != "" {
+		cfg.FlareSolverrProxyURL = fetchFlareSolverrProxy
+	}
+	if cmd.Flags().Changed("flaresolverr-no-proxy") {
+		cfg.FlareSolverrNoProxy = fetchFlareSolverrNoProxy
+	}
 
-	res := fetch.New(cfg).Fetch(rawURL)
+	// Resolve routing before the request: --no-fallback is an alias for
+	// --via direct. An unknown mode, or a forced tier with no endpoint, is a
+	// usage error (exit 2) naming the missing env var or flag, because the
+	// same invocation can never succeed.
+	via := fetchVia
+	if fetchNoFallback {
+		via = fetch.ViaDirect
+	}
+	switch via {
+	case fetch.ViaAuto, fetch.ViaDirect, fetch.ViaProxy, fetch.ViaFlareSolverr:
+	default:
+		return output.UsageError(fmt.Errorf("invalid argument %q for \"--via\" flag: use auto, direct, proxy, or flaresolverr", via))
+	}
+	if via == fetch.ViaProxy && cfg.ProxyURL == "" {
+		return output.UsageError(errors.New("invalid argument \"proxy\" for \"--via\" flag: --via proxy requires a proxy URL: set FETCH_PROXY_URL or pass --proxy <url>"))
+	}
+	if via == fetch.ViaFlareSolverr && cfg.FlareSolverrURL == "" {
+		return output.UsageError(errors.New("invalid argument \"flaresolverr\" for \"--via\" flag: --via flaresolverr requires a FlareSolverr URL: set FETCH_FLARESOLVERR_URL or pass --flaresolverr <url>"))
+	}
+
+	res := fetch.New(cfg).Fetch(rawURL, via)
 	if res.Err != nil {
 		return &fetchFailure{err: fmt.Errorf("fetch %s: %w", rawURL, res.Err), status: res.Status}
 	}

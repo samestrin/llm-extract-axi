@@ -123,18 +123,24 @@ func need(a args, keys ...string) error {
 var tools = []tool{
 	{
 		name:        "fetch",
-		description: "Fetch a URL and return a TOON envelope: url, status, content_type, bytes (the whole body size), truncated, and body (the first 4096 bytes, cut on a character boundary). Use head to set the cut or full for the whole body; output saves the whole body (including a non-text body, which the envelope leaves empty) to a file path and leaves body out; fields selects envelope fields. With format=markdown the body is the main content of an HTML page as Markdown, made without a model: bytes and truncated then describe the Markdown, source_bytes the fetched HTML, and title and byline come from the page; a page that is not HTML or has no main content is an error, never an empty body. A challenge page or failed fetch is an error, not an empty result; a body over the size cap is an error whose help[] step can be followed with max_bytes.",
+		description: "Fetch a URL and return a TOON envelope: url, status, content_type, bytes (the whole body size), tier (which tier served the page: direct, proxy or flaresolverr), truncated, and body (the first 4096 bytes, cut on a character boundary). Use head to set the cut or full for the whole body; output saves the whole body (including a non-text body, which the envelope leaves empty) to a file path and leaves body out; fields selects envelope fields. With format=markdown the body is the main content of an HTML page as Markdown, made without a model: bytes and truncated then describe the Markdown, source_bytes the fetched HTML, and title and byline come from the page; a page that is not HTML or has no main content is an error, never an empty body. A challenge page or failed fetch is an error, not an empty result; a body over the size cap is an error whose help[] step can be followed with max_bytes. Routing: by default a fallback ladder (direct HTTP, then a rotating proxy on IP-level blocks, then FlareSolverr on Cloudflare/JS challenge pages) driven by the via, proxy and flaresolverr arguments and the FETCH_PROXY_URL / FETCH_FLARESOLVERR_URL variables; no_fallback forces a direct-only fetch. Proxy credentials in a proxy URL are never printed; for the FlareSolverr render they are sent to FlareSolverr as separate username and password fields.",
 		schema: schema([]string{"url"}, map[string]any{
-			"url":        prop("string", "URL to fetch"),
-			"timeout":    prop("integer", "Per-attempt timeout in seconds"),
-			"retries":    prop("integer", "Retries on connection errors and 5xx"),
-			"user_agent": prop("string", "Override the request User-Agent"),
-			"head":       prop("integer", "Return the first N bytes of the body instead of 4096; 1 or more, and not together with full"),
-			"full":       prop("boolean", "Return the whole body; not together with head or output"),
-			"output":     prop("string", "Save the whole body to this file path (absolute, or relative to the server's working directory); the envelope then leaves body out; not together with head or full"),
-			"fields":     prop("string", "Comma-separated envelope fields to return, e.g. bytes,truncated,output"),
-			"format":     prop("string", "raw (the body as received, the default) or markdown (the main content of an HTML page as Markdown)"),
-			"max_bytes":  prop("integer", "Maximum response body size in bytes; a larger body is an error (default 16 MiB)"),
+			"url":                   prop("string", "URL to fetch"),
+			"timeout":               prop("integer", "Per-attempt timeout in seconds"),
+			"retries":               prop("integer", "Retries on connection errors and 5xx"),
+			"user_agent":            prop("string", "Override the request User-Agent"),
+			"head":                  prop("integer", "Return the first N bytes of the body instead of 4096; 1 or more, and not together with full"),
+			"full":                  prop("boolean", "Return the whole body; not together with head or output"),
+			"output":                prop("string", "Save the whole body to this file path (absolute, or relative to the server's working directory); the envelope then leaves body out; not together with head or full"),
+			"fields":                prop("string", "Comma-separated envelope fields to return, e.g. bytes,truncated,output"),
+			"format":                prop("string", "raw (the body as received, the default) or markdown (the main content of an HTML page as Markdown)"),
+			"max_bytes":             prop("integer", "Maximum response body size in bytes; a larger body is an error (default 16 MiB)"),
+			"via":                   prop("string", "Routing: auto=full fallback ladder (default), or force a single tier (direct/proxy/flaresolverr)"),
+			"no_fallback":           prop("boolean", "Direct fetch only (alias for via=direct)"),
+			"proxy":                 prop("string", "Rotating proxy URL (overrides FETCH_PROXY_URL); credentials are never printed"),
+			"flaresolverr":          prop("string", "FlareSolverr endpoint (overrides FETCH_FLARESOLVERR_URL)"),
+			"flaresolverr_proxy":    prop("string", "Proxy for the FlareSolverr render only; credentials in the URL are forwarded to FlareSolverr (overrides FETCH_FLARESOLVERR_PROXY_URL)"),
+			"flaresolverr_no_proxy": prop("boolean", "Keep the FlareSolverr render direct even when a proxy is configured (FlareSolverr otherwise egresses through the proxy, which defeats IP blocks on sites like Reddit but uses more proxy bandwidth)"),
 		}),
 		build: func(a args) ([]string, error) {
 			if err := need(a, "url"); err != nil {
@@ -155,6 +161,14 @@ var tools = []tool{
 			out = a.flagBool(out, "full", "--full")
 			out = a.flagStr(out, "output", "--output")
 			out = a.flagStr(out, "fields", "--fields")
+			// Routing passthrough: the CLI validates via and the forced-tier
+			// URLs itself, so the server holds no logic of its own.
+			out = a.flagStr(out, "via", "--via")
+			out = a.flagStr(out, "proxy", "--proxy")
+			out = a.flagStr(out, "flaresolverr", "--flaresolverr")
+			out = a.flagStr(out, "flaresolverr_proxy", "--flaresolverr-proxy")
+			out = a.flagBool(out, "no_fallback", "--no-fallback")
+			out = a.flagBool(out, "flaresolverr_no_proxy", "--flaresolverr-no-proxy")
 			// The url is a positional, so it goes last and after "--": a url
 			// such as --output=... would otherwise be parsed as a flag.
 			return append(out, "--", a.str("url")), nil
