@@ -239,6 +239,36 @@ func TestFetchCmdFlareSolverrCredentialsNeverPrinted(t *testing.T) {
 	}
 }
 
+// Defends the credential rule end to end on the FlareSolverr error-message
+// path: FlareSolverr is a third party whose message can echo the proxy it was
+// given (ERR_PROXY_* failures quote the URL, credentials included), and no
+// command output may print the password.
+func TestFetchCmdFlareSolverrErrorMessageNeverPrinted(t *testing.T) {
+	srv := pageServer(t, http.StatusForbidden, "<title>Just a moment...</title>")
+	const secret = "s3cr3t-p4ss"
+	flare := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = fmt.Fprintf(w, `{"status":"error","message":"ERR_PROXY_CONNECTION_FAILED: could not connect to http://user:%s@proxy.example.com:8080"}`, secret)
+	}))
+	t.Cleanup(flare.Close)
+
+	for _, args := range [][]string{
+		{srv.URL, "--flaresolverr", flare.URL},
+		{srv.URL, "--flaresolverr", flare.URL, "--json"},
+	} {
+		code, out, errOut := runFetchCmd(t, args...)
+		if code == 0 || !fetchError(out, errOut) {
+			t.Fatalf("%v: code=%d out=%q err=%q", args, code, out, errOut)
+		}
+		if strings.Contains(out, secret) || strings.Contains(errOut, secret) {
+			t.Errorf("%v: output leaked the FlareSolverr proxy password: out=%q err=%q", args, out, errOut)
+		}
+		if !strings.Contains(out, "user:***@proxy.example.com:8080") {
+			t.Errorf("%v: error does not carry the masked proxy URL: %q", args, out)
+		}
+	}
+}
+
 // Defends --via flaresolverr with --flaresolverr: the renderer is forced even
 // though the direct tier would succeed, and the envelope says which tier
 // served the page.

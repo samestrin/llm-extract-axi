@@ -165,6 +165,10 @@ type Fetcher struct {
 	cfg *Config
 	// sleep waits before retry number attempt+1; replaced in tests.
 	sleep func(attempt int)
+	// newProxyClient builds the proxy-tier client; replaced in tests to
+	// inject a transport whose errors quote the proxy URL, which Go's own
+	// client errors never do.
+	newProxyClient func(proxyURL string, timeout time.Duration) (*http.Client, error)
 }
 
 // New builds a Fetcher. A nil cfg loads configuration from the environment.
@@ -174,7 +178,7 @@ func New(cfg *Config) *Fetcher {
 	}
 	return &Fetcher{cfg: cfg, sleep: func(attempt int) {
 		time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
-	}}
+	}, newProxyClient: proxyClient}
 }
 
 func (f *Fetcher) timeout() time.Duration {
@@ -273,7 +277,7 @@ func (f *Fetcher) attemptDirect(rawURL string) *Result {
 }
 
 func (f *Fetcher) attemptProxy(rawURL string) *Result {
-	client, err := proxyClient(f.cfg.ProxyURL, f.timeout())
+	client, err := f.newProxyClient(f.cfg.ProxyURL, f.timeout())
 	if err != nil {
 		// Never wrap the parse error: url.Parse echoes the raw URL, which can
 		// carry the proxy credentials. The message names where the URL came

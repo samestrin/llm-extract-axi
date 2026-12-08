@@ -1,14 +1,82 @@
 package fetch
 
 import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // These tests defend one rule: a proxy URL that carries credentials is never
 // printed — not in an error, not in a log line, not in any output. The
 // credential itself is the leak; the host and port may stay visible so an
 // error can still name which proxy failed.
+
+// errRoundTripper is a transport that always fails with msg. It stands in
+// for a proxy connection whose error text quotes the proxy URL — something
+// Go's own client errors never do, so it must be injected to prove the
+// attemptProxy redaction wiring.
+type errRoundTripper struct{ msg string }
+
+func (rt errRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New(rt.msg)
+}
+
+// Defends the attemptProxy redaction wiring (res.Err = f.redactErr): a
+// transport error through the proxy that quotes the credential-bearing proxy
+// URL must be masked before the error reaches the caller. Go's own client
+// errors never echo the proxy URL, so a transport that does is injected here;
+// the wiring is what stands between such an error and the command's output.
+func TestProxyTransportErrorRedactsCredentials(t *testing.T) {
+	const proxyURL = "http://user:secretpw@proxy.example.com:8080"
+	f := New(ladderConfig())
+	f.cfg.ProxyURL = proxyURL
+	f.newProxyClient = func(_ string, _ time.Duration) (*http.Client, error) {
+		return &http.Client{Transport: errRoundTripper{msg: "proxyconnect failed: " + proxyURL}}, nil
+	}
+
+	res := f.Fetch("https://target/", ViaProxy)
+	if res.Err == nil {
+		t.Fatal("expected a transport error through the proxy")
+	}
+	msg := res.Err.Error()
+	if strings.Contains(msg, "secretpw") {
+		t.Errorf("error leaked the proxy password: %q", msg)
+	}
+	if !strings.Contains(msg, "user:***@proxy.example.com:8080") {
+		t.Errorf("error does not carry the masked proxy URL: %q", msg)
+	}
+}
+
+// Defends the redactCreds(fr.Message) wiring in the FlareSolverr error path:
+// FlareSolverr is a third party whose error message can echo the proxy it was
+// given (ERR_PROXY_* failures quote the URL, credentials included), so the
+// message must be masked before it is surfaced.
+func TestFlareSolverrErrorMessageRedactsCredentials(t *testing.T) {
+	const secret = "secretpw"
+	flare := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"status":"error","message":"ERR_PROXY_CONNECTION_FAILED: could not connect to http://user:%s@proxy.example.com:8080"}`, secret)
+	}))
+	t.Cleanup(flare.Close)
+
+	cfg := ladderConfig()
+	cfg.FlareSolverrURL = flare.URL
+	res := New(cfg).Fetch("https://target/", ViaFlareSolverr)
+
+	if res.Err == nil {
+		t.Fatal("expected a flaresolverr error")
+	}
+	msg := res.Err.Error()
+	if strings.Contains(msg, secret) {
+		t.Errorf("error leaked the FlareSolverr proxy password: %q", msg)
+	}
+	if !strings.Contains(msg, "user:***@proxy.example.com:8080") {
+		t.Errorf("error does not carry the masked proxy URL: %q", msg)
+	}
+}
 
 // Defends the direct port of llm-tools' guard: a malformed proxy URL must
 // never leak its embedded credentials through the surfaced error
