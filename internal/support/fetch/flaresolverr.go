@@ -97,7 +97,7 @@ func (f *Fetcher) attemptFlareSolverrRetry(ctx context.Context, rawURL string) *
 		res = f.attemptFlareSolverr(ctx, rawURL)
 		// An over-cap render is final: the same page rendered again is the
 		// same size.
-		if (res.Err == nil && !renderFailed(res.Body)) || errors.Is(res.Err, context.Canceled) || errors.Is(res.Err, context.DeadlineExceeded) || errors.Is(res.Err, ErrTooLarge) {
+		if (res.Err == nil && !renderFailed(res.Body)) || errors.Is(res.Err, ErrTooLarge) {
 			break
 		}
 		if attempt < retries {

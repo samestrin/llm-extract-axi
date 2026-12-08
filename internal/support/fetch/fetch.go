@@ -234,9 +234,6 @@ func (f *Fetcher) Fetch(rawURL string, via string) *Result {
 // where the URL comes from. With neither proxy nor FlareSolverr configured,
 // ViaAuto is exactly the direct GET: every escalation branch is skipped.
 func (f *Fetcher) FetchContext(ctx context.Context, rawURL, via string) *Result {
-	if err := ctx.Err(); err != nil {
-		return &Result{URL: rawURL, Err: err}
-	}
 	switch via {
 	case ViaDirect:
 		return f.attemptDirect(ctx, rawURL)
@@ -254,6 +251,11 @@ func (f *Fetcher) FetchContext(ctx context.Context, rawURL, via string) *Result 
 
 	// ViaAuto (and any unspecified value): the full ladder.
 	res := f.attemptDirect(ctx, rawURL)
+	if err := ctx.Err(); err != nil {
+		res.Err = err
+		res.Body, res.Bytes = nil, 0
+		return res
+	}
 
 	switch classify(res) {
 	case kindOK, kindTerminal:
@@ -268,6 +270,11 @@ func (f *Fetcher) FetchContext(ctx context.Context, rawURL, via string) *Result 
 	case kindBlocked:
 		if f.cfg.ProxyURL != "" {
 			pres := f.attemptProxy(ctx, rawURL)
+			if err := ctx.Err(); err != nil {
+				pres.Err = err
+				pres.Body, pres.Bytes = nil, 0
+				return pres
+			}
 			switch classify(pres) {
 			case kindOK, kindTerminal:
 				return pres
@@ -318,7 +325,7 @@ func (f *Fetcher) doHTTP(ctx context.Context, client *http.Client, rawURL string
 	var res *Result
 	for attempt := 0; attempt <= retries; attempt++ {
 		res = f.doHTTPOnce(ctx, client, rawURL, tier)
-		if res.Err == nil || errors.Is(res.Err, context.Canceled) || errors.Is(res.Err, context.DeadlineExceeded) || errors.Is(res.Err, ErrChallenge) || errors.Is(res.Err, ErrTooLarge) || (res.Status > 0 && res.Status < 500) {
+		if res.Err == nil || errors.Is(res.Err, ErrChallenge) || errors.Is(res.Err, ErrTooLarge) || (res.Status > 0 && res.Status < 500) {
 			return res
 		}
 		if attempt < retries {
@@ -415,9 +422,6 @@ func statusError(r *Result) error {
 func classify(r *Result) failureKind {
 	if r.Err == nil {
 		return kindOK
-	}
-	if errors.Is(r.Err, context.Canceled) || errors.Is(r.Err, context.DeadlineExceeded) {
-		return kindTerminal
 	}
 	if errors.Is(r.Err, ErrChallenge) {
 		return kindChallenge

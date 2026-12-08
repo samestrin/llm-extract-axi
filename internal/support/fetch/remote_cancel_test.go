@@ -79,6 +79,34 @@ func TestFetchContextCancelDoesNotEscalate(t *testing.T) {
 	}
 }
 
+// Defends cancellation at the second tier: a cancelled proxy result is terminal
+// and cannot fall through to FlareSolverr as another transport failure.
+func TestFetchContextCancelAtProxyDoesNotEscalate(t *testing.T) {
+	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer direct.Close()
+	proxy, started, _ := slowCancelServer(t)
+	var flareHits atomic.Int32
+	flare := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flareHits.Add(1)
+		_, _ = w.Write([]byte(`{"status":"ok","solution":{"status":200,"response":"flare"}}`))
+	}))
+	defer flare.Close()
+
+	cfg := &Config{Timeout: 30, MaxRetries: 2, ProxyURL: proxy.URL, FlareSolverrURL: flare.URL}
+	ctx, cancel := context.WithCancel(context.Background())
+	resultC := make(chan *Result, 1)
+	go func() { resultC <- New(cfg).FetchContext(ctx, direct.URL, ViaAuto) }()
+	awaitCancelSignal(t, started)
+	cancel()
+	res := awaitCancelResult(t, resultC)
+	assertCancelledResult(t, res, TierProxy)
+	if got := flareHits.Load(); got != 0 {
+		t.Errorf("cancelled proxy request escalated to FlareSolverr: %d hits", got)
+	}
+}
+
 // Defends the production retry timer: cancellation during the first 500 ms
 // backoff returns before that timer fires, and the next attempt is never made.
 func TestFetchContextCancelInterruptsRetrySleep(t *testing.T) {
