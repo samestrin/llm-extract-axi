@@ -137,6 +137,8 @@ type ExtractLinksResult struct {
 	Tr        string `json:"tr,omitempty"`
 	// Help is next steps, set only under --axi; --json never carries it.
 	Help []string `json:"help,omitempty"`
+
+	countBoundCut bool
 }
 
 // noLinksMessage is the explicit zero-result message.
@@ -256,6 +258,7 @@ func runExtractLinks(cmd *cobra.Command, args []string) error {
 			// partial result alongside the error, and the exit is non-zero.
 			// All of them: rankLinksWithLLM may return only the first --max-links.
 			found := len(links)
+			result.countBoundCut = found > extractLinksMaxLinks
 			ranked, err := rankLinksWithLLM(cmd.Context(), links, extractLinksContext, extractLinksTimeout, extractLinksMaxLinks)
 			if err != nil {
 				cause = fmt.Errorf("LLM ranking failed: %w", err)
@@ -314,7 +317,7 @@ func extractLinksHelp(result ExtractLinksResult, cause error) []string {
 	default:
 		help = []string{"Read the top link: llm-extract extract-relevant --path " + pathArg("links[0].href") + " --context '<what you need>'"}
 	}
-	if result.Truncated != "" {
+	if result.Truncated != "" && result.countBoundCut {
 		raised := extractLinksMaxLinks
 		if raised <= int(^uint(0)>>1)/2 {
 			raised *= 2
