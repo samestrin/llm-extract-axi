@@ -21,12 +21,13 @@ import (
 )
 
 var (
-	extractLinksURL     string
-	extractLinksContext string
-	extractLinksTimeout int
-	extractLinksJSON    bool
-	extractLinksMinimal bool
-	extractLinksFields  string
+	extractLinksURL      string
+	extractLinksContext  string
+	extractLinksTimeout  int
+	extractLinksMaxLinks int
+	extractLinksJSON     bool
+	extractLinksMinimal  bool
+	extractLinksFields   string
 )
 
 // linkFields are the fields a link row can carry, in print order.
@@ -131,7 +132,7 @@ type ExtractLinksResult struct {
 	Error     string `json:"error,omitempty"`
 	E         string `json:"e,omitempty"`
 	// Truncated says the model ranked a cut-down input: only the first
-	// maxRankedLinks links, or a prompt cut at maxLinksPromptBytes.
+	// --max-links links, or a prompt cut at maxLinksPromptBytes.
 	Truncated string `json:"truncated,omitempty"`
 	Tr        string `json:"tr,omitempty"`
 	// Help is next steps, set only under --axi; --json never carries it.
@@ -141,9 +142,8 @@ type ExtractLinksResult struct {
 // noLinksMessage is the explicit zero-result message.
 const noLinksMessage = "no links found"
 
-// maxRankedLinks and maxLinksPromptBytes bound what --context ranking sends
-// the model: the first maxRankedLinks links, in a prompt cut at
-// maxLinksPromptBytes.
+// maxRankedLinks is the default --max-links count bound. maxLinksPromptBytes
+// is the hard byte bound on what --context ranking sends the model.
 const (
 	maxRankedLinks      = 100
 	maxLinksPromptBytes = 25000
@@ -172,6 +172,8 @@ RANKING MODES:
 2. LLM Mode (when --context is provided):
    Uses an LLM to rank links by relevance to the specified context.
    Scores range from 0-100 based on semantic relevance.
+   --max-links (default 100) bounds how many links are sent, within the
+   hard 25,000-byte prompt cap.
    Requires OpenAI-compatible API configuration.
 
 Each link includes its parent section heading when available.
@@ -200,6 +202,7 @@ Examples:
 	cmd.Flags().StringVar(&extractLinksURL, "url", "", "URL to extract links from (required)")
 	cmd.Flags().StringVar(&extractLinksContext, "context", "", "Context for LLM-based ranking (enables LLM mode)")
 	cmd.Flags().IntVar(&extractLinksTimeout, "timeout", 30, "HTTP timeout in seconds")
+	cmd.Flags().IntVar(&extractLinksMaxLinks, "max-links", maxRankedLinks, "Most links sent for ranking with --context, within the 25,000-byte prompt cap")
 	cmd.Flags().BoolVar(&extractLinksJSON, "json", false, "Output as JSON")
 	cmd.Flags().BoolVar(&extractLinksMinimal, "min", false, "Output in minimal/token-optimized format")
 	cmd.Flags().StringVar(&extractLinksFields, "fields", "", "Comma-separated link fields to print: href,text,score,section,context (default href,text,score,section)")
@@ -225,6 +228,12 @@ func runExtractLinks(cmd *cobra.Command, args []string) error {
 	if err := atLeast("timeout", extractLinksTimeout, 1); err != nil {
 		return err
 	}
+	if err := atLeast("max-links", extractLinksMaxLinks, 1); err != nil {
+		return err
+	}
+	if cmd.Flags().Changed("max-links") && extractLinksContext == "" {
+		return output.UsageError(errors.New("--max-links requires --context"))
+	}
 
 	result := ExtractLinksResult{
 		URL: extractLinksURL,
@@ -245,16 +254,16 @@ func runExtractLinks(cmd *cobra.Command, args []string) error {
 		if extractLinksContext != "" {
 			// On failure the heuristic links are kept: they are printed as a
 			// partial result alongside the error, and the exit is non-zero.
-			// All of them: rankLinksWithLLM may return only the first 100.
+			// All of them: rankLinksWithLLM may return only the first --max-links.
 			found := len(links)
-			ranked, err := rankLinksWithLLM(cmd.Context(), links, extractLinksContext, extractLinksTimeout)
+			ranked, err := rankLinksWithLLM(cmd.Context(), links, extractLinksContext, extractLinksTimeout, extractLinksMaxLinks)
 			if err != nil {
 				cause = fmt.Errorf("LLM ranking failed: %w", err)
 				result.Error = cause.Error()
-				result.Truncated = failedRankingTruncation(found)
+				result.Truncated = failedRankingTruncation(found, extractLinksMaxLinks)
 			} else {
 				links = ranked
-				result.Truncated = rankingTruncation(found)
+				result.Truncated = rankingTruncation(found, extractLinksMaxLinks)
 			}
 		}
 		result.Links = links
@@ -282,27 +291,37 @@ func runExtractLinks(cmd *cobra.Command, args []string) error {
 }
 
 // extractLinksHelp is the help[] block under --axi: what to run next after an
-// error, an empty result, or a list. cause is the error behind result.Error.
+// error, an empty result, a list, or truncated ranking input. cause is the
+// error behind result.Error.
 func extractLinksHelp(result ExtractLinksResult, cause error) []string {
 	const usage = "Run 'llm-extract extract-links --help' for usage"
+	var help []string
 	switch {
 	case result.Error != "" && isKeyProblem(cause):
-		return []string{"Check the key configuration: OPENAI_API_KEY, or ANTHROPIC_API_KEY with OPENAI_BASE_URL; or drop --context to rank by page position without a model", usage}
+		help = []string{"Check the key configuration: OPENAI_API_KEY, or ANTHROPIC_API_KEY with OPENAI_BASE_URL; or drop --context to rank by page position without a model", usage}
 	// Any other ranking failure, such as a reply that is not JSON or a server
 	// error, says nothing about the key; sending the caller to fix a key that
 	// works wastes the retry.
 	case result.Error != "" && strings.HasPrefix(result.Error, "LLM ranking failed"):
-		return []string{"The model call or its reply failed; run the command again, or drop --context to rank by page position without a model", usage}
+		help = []string{"The model call or its reply failed; run the command again, or drop --context to rank by page position without a model", usage}
 	// A page over the size cap is not fixed by a longer timeout.
 	case result.Error != "" && errors.Is(cause, fetch.ErrTooLarge):
-		return []string{"The page is larger than the size cap; raise FETCH_MAX_BYTES if the whole page is wanted, then run the command again", usage}
+		help = []string{"The page is larger than the size cap; raise FETCH_MAX_BYTES if the whole page is wanted, then run the command again", usage}
 	case result.Error != "":
-		return []string{"Check the URL is reachable, or raise --timeout, then run the command again", usage}
+		help = []string{"Check the URL is reachable, or raise --timeout, then run the command again", usage}
 	case len(result.Links) == 0:
-		return []string{"Read the page text instead: llm-extract extract-relevant --path " + pathArg("url") + " --context '<what you need>'"}
+		help = []string{"Read the page text instead: llm-extract extract-relevant --path " + pathArg("url") + " --context '<what you need>'"}
 	default:
-		return []string{"Read the top link: llm-extract extract-relevant --path " + pathArg("links[0].href") + " --context '<what you need>'"}
+		help = []string{"Read the top link: llm-extract extract-relevant --path " + pathArg("links[0].href") + " --context '<what you need>'"}
 	}
+	if result.Truncated != "" {
+		raised := extractLinksMaxLinks
+		if raised <= int(^uint(0)>>1)/2 {
+			raised *= 2
+		}
+		help = append(help, fmt.Sprintf("Rank more links (the 25000-byte prompt cap still applies): llm-extract extract-links --url %s --context '<what you need>' --max-links %d", pathArg("url"), raised))
+	}
+	return help
 }
 
 // isKeyProblem reports whether err is about the model key: a configuration
@@ -317,10 +336,10 @@ func isKeyProblem(err error) bool {
 
 // rankingTruncation says how the model's ranking input was cut down from the
 // found links, or returns "" when it saw them all.
-func rankingTruncation(found int) string {
+func rankingTruncation(found, maxLinks int) string {
 	var notes []string
-	if found > maxRankedLinks {
-		notes = append(notes, fmt.Sprintf("the model ranked only the first %d of %d links; the other %d are not in the result", maxRankedLinks, found, found-maxRankedLinks))
+	if found > maxLinks {
+		notes = append(notes, fmt.Sprintf("the model ranked only the first %d of %d links; the other %d are not in the result", maxLinks, found, found-maxLinks))
 	}
 	if llmPromptsCut.Load() > 0 {
 		notes = append(notes, fmt.Sprintf("the ranking input was cut at %d bytes; links past the cut were not seen by the model and keep their page-position score", maxLinksPromptBytes))
@@ -342,13 +361,13 @@ func pathArg(field string) string {
 // failedRankingTruncation says how the input of a ranking that failed was cut
 // down, or returns "" when it was not or no prompt was sent. Every found link
 // is still in the result, unranked.
-func failedRankingTruncation(found int) string {
+func failedRankingTruncation(found, maxLinks int) string {
 	if llmPrompts.Load() == 0 {
 		return ""
 	}
 	var notes []string
-	if found > maxRankedLinks {
-		notes = append(notes, fmt.Sprintf("the failed ranking sent the model only the first %d of %d links", maxRankedLinks, found))
+	if found > maxLinks {
+		notes = append(notes, fmt.Sprintf("the failed ranking sent the model only the first %d of %d links", maxLinks, found))
 	}
 	if llmPromptsCut.Load() > 0 {
 		notes = append(notes, fmt.Sprintf("the failed ranking's input was cut at %d bytes", maxLinksPromptBytes))
@@ -612,7 +631,7 @@ type LLMRanking struct {
 // rankLinksWithLLM uses an LLM to rank links by relevance to the given context.
 // The model call runs under ctx with the per-call timeout as a child deadline,
 // so whichever fires first ends it.
-func rankLinksWithLLM(ctx context.Context, links []LinkInfo, contextText string, timeout int) ([]LinkInfo, error) {
+func rankLinksWithLLM(ctx context.Context, links []LinkInfo, contextText string, timeout, maxLinks int) ([]LinkInfo, error) {
 	if len(links) == 0 {
 		return links, nil
 	}
@@ -628,8 +647,8 @@ func rankLinksWithLLM(ctx context.Context, links []LinkInfo, contextText string,
 
 	// Prepare links for LLM input (limit to avoid token limits). The run
 	// reports the cut in its result's truncated field.
-	if len(links) > maxRankedLinks {
-		links = links[:maxRankedLinks]
+	if len(links) > maxLinks {
+		links = links[:maxLinks]
 	}
 
 	llmLinks := make([]LLMLinkInput, len(links))

@@ -176,11 +176,12 @@ var tools = []tool{
 	},
 	{
 		name:        "extract_links",
-		description: "Extract links from a URL; with context, rank them by relevance using a model.",
+		description: "Extract links from a URL; with context, rank them by relevance using a model. A truncated result's help[] step to raise --max-links can be followed with max_links.",
 		schema: schema([]string{"url"}, map[string]any{
-			"url":     prop("string", "URL to extract links from"),
-			"context": prop("string", "What the links are wanted for (enables model ranking)"),
-			"timeout": prop("integer", "HTTP timeout in seconds"),
+			"url":       prop("string", "URL to extract links from"),
+			"context":   prop("string", "What the links are wanted for (enables model ranking)"),
+			"timeout":   prop("integer", "HTTP timeout in seconds"),
+			"max_links": prop("integer", "Maximum links sent for ranking with context (default 100), within the 25,000-byte prompt cap"),
 		}),
 		build: func(a args) ([]string, error) {
 			if err := need(a, "url"); err != nil {
@@ -188,6 +189,7 @@ var tools = []tool{
 			}
 			out := []string{"extract-links", "--url", a.str("url")}
 			out = a.flagStr(out, "context", "--context")
+			out = a.flagInt(out, "max_links", "--max-links")
 			return a.flagInt(out, "timeout", "--timeout"), nil
 		},
 	},
