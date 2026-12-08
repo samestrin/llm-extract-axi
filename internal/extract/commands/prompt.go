@@ -157,10 +157,12 @@ func newPromptCmd() *cobra.Command {
 		Short: "Run a prompt through the model API, with checks, retries and a cache",
 		Long: `Run a prompt through the model API and return the answer.
 
-One prompt: --prompt text, --file <file>, or --template <file> with [[var]]
-placeholders filled from repeatable --var key=value (or key=@file, whose
-value is the file's content; --strip trims it). An unsubstituted [[var]] is
-a usage error before any model call. --instruction is the system prompt,
+One prompt: --prompt text, --file <file>, or --template <file>. [[var]]
+placeholders in any of the three are filled from repeatable --var
+key=value (or key=@file, whose value is the file's content; --strip trims
+it); a placeholder nothing fills is a usage error before any model call, and
+a value is substituted verbatim, never rescanned, so a value's own [[...]]
+reaches the model as written. --instruction is the system prompt,
 --output saves the answer to a file, --timeout bounds each attempt.
 
 The answer is checked in code before it is accepted: --min-length,
@@ -177,8 +179,11 @@ it. A cached answer is checked again before it is returned.
 
 Batch, replacing foreach: --files (repeatable or comma-separated, wildcards
 expanded) or --glob runs the template once per file. Each file provides
-CONTENT, FILENAME, FILEPATH, EXTENSION, DIRNAME, INDEX and TOTAL, beside the
---var values. --output-dir (required) receives each answer, named by
+CONTENT, FILEPATH, FILENAME, EXTENSION, DIRNAME, INDEX and TOTAL, beside the
+--var values. Wildcard --files entries and --glob matches skip dotfiles and
+credential-shaped names (a file named explicitly, without a wildcard, is
+still read); each skipped match is a skipped row naming the reason.
+--output-dir (required) receives each answer, named by
 --output-pattern ({{name}}, {{ext}}, {{filename}}; default {{filename}}).
 --parallel bounds the concurrent files, --skip-existing skips files whose
 output already exists. The result is one list, per file: path, status,
@@ -365,34 +370,35 @@ func runPromptSingle(cmd *cobra.Command, config *llmapi.APIConfig, client *llmap
 }
 
 // buildSinglePrompt assembles the user prompt from --prompt, --file or
-// --template plus --var, refusing a placeholder nothing fills.
+// --template, then fills the --var values into it and refuses a placeholder
+// nothing fills: --var applies to every source, so it is never parsed and
+// then silently ignored, and no source is sent with an [[var]] its caller
+// left unfilled.
 func buildSinglePrompt(vars map[string]string) (string, error) {
+	var source string
 	switch {
 	case promptText != "":
-		return promptText, nil
+		source = promptText
 	case promptFile != "":
 		b, err := os.ReadFile(promptFile)
 		if err != nil {
 			return "", output.UsageError(fmt.Errorf("failed to read prompt file: %w", err))
 		}
-		return string(b), nil
+		source = string(b)
+	default:
+		b, err := os.ReadFile(promptTemplate)
+		if err != nil {
+			return "", output.UsageError(fmt.Errorf("failed to read template: %w", err))
+		}
+		source = string(b)
 	}
-	b, err := os.ReadFile(promptTemplate)
-	if err != nil {
-		return "", output.UsageError(fmt.Errorf("failed to read template: %w", err))
+	// The check runs on the text before substitution: a variable value that
+	// itself holds [[...]] is data, not a placeholder to fill, so it reaches
+	// the model as written, like a batch file's own placeholders do.
+	if missing := unfilledPromptVars(source, vars); len(missing) > 0 {
+		return "", output.UsageError(fmt.Errorf("prompt variable(s) not provided: %s", strings.Join(missing, ", ")))
 	}
-	return filledPromptTemplate(string(b), vars)
-}
-
-// filledPromptTemplate substitutes vars into template and reports any
-// placeholder left over as a usage error, so a prompt is never sent with an
-// unfilled [[var]] in it.
-func filledPromptTemplate(template string, vars map[string]string) (string, error) {
-	filled := substitutePromptVars(template, vars)
-	if missing := missingPromptVars(filled); len(missing) > 0 {
-		return "", output.UsageError(fmt.Errorf("template variable(s) not provided: %s", strings.Join(missing, ", ")))
-	}
-	return filled, nil
+	return substitutePromptVars(source, vars), nil
 }
 
 // askPrompt answers one prompt: the cache first, then up to 1 + retries
@@ -543,23 +549,36 @@ func parsePromptVars(raw []string, strip bool) (map[string]string, error) {
 // unsubstitutedVarRe matches a [[name]] placeholder.
 var unsubstitutedVarRe = regexp.MustCompile(`\[\[(\w+)\]\]`)
 
-// substitutePromptVars replaces every [[key]] in template whose key is in
-// vars.
+// substitutePromptVars fills every [[key]] in template whose key is in vars,
+// in one pass over the original text: each match is replaced with its value
+// verbatim and a replacement is never rescanned, so a value that itself
+// holds [[...]] (a file's content among them) reaches the model exactly as
+// written, and the result never depends on map iteration order. A match with
+// no value is copied unchanged, for the caller's unfilled check to find.
 func substitutePromptVars(template string, vars map[string]string) string {
-	out := template
-	for key, value := range vars {
-		out = strings.ReplaceAll(out, "[["+key+"]]", value)
+	var b strings.Builder
+	last := 0
+	for _, m := range unsubstitutedVarRe.FindAllStringSubmatchIndex(template, -1) {
+		b.WriteString(template[last:m[0]])
+		if value, ok := vars[template[m[2]:m[3]]]; ok {
+			b.WriteString(value)
+		} else {
+			b.WriteString(template[m[0]:m[1]])
+		}
+		last = m[1]
 	}
-	return out
+	b.WriteString(template[last:])
+	return b.String()
 }
 
-// missingPromptVars lists the placeholders still left in filled, in order of
-// first appearance, so the error names them without duplicates.
-func missingPromptVars(filled string) []string {
+// unfilledPromptVars lists the [[name]] placeholders in text that vars hold
+// no value for, in order of first appearance, so the error names them
+// without duplicates.
+func unfilledPromptVars(text string, vars map[string]string) []string {
 	seen := map[string]bool{}
 	var missing []string
-	for _, m := range unsubstitutedVarRe.FindAllStringSubmatch(filled, -1) {
-		if !seen[m[1]] {
+	for _, m := range unsubstitutedVarRe.FindAllStringSubmatch(text, -1) {
+		if _, ok := vars[m[1]]; !ok && !seen[m[1]] {
 			seen[m[1]] = true
 			missing = append(missing, m[1])
 		}
@@ -620,17 +639,42 @@ func savePromptCache(key, answer string) error {
 	return os.WriteFile(filepath.Join(dir, key), []byte(answer), 0o644)
 }
 
-// promptBatchMissingVars lists the custom placeholders a batch template still
-// needs: the built-ins each file provides are never missing.
-func promptBatchMissingVars(template string, vars map[string]string) []string {
-	builtIn := map[string]bool{"CONTENT": true, "FILENAME": true, "FILEPATH": true, "EXTENSION": true, "DIRNAME": true, "INDEX": true, "TOTAL": true}
-	var missing []string
-	for _, m := range missingPromptVars(template) {
-		if !builtIn[m] {
-			missing = append(missing, m)
-		}
+// promptBatchBuiltIns are the placeholders every batch file provides.
+var promptBatchBuiltIns = map[string]bool{"CONTENT": true, "FILENAME": true, "FILEPATH": true, "EXTENSION": true, "DIRNAME": true, "INDEX": true, "TOTAL": true}
+
+// promptBatchVars merges the --var values with the built-ins one file
+// provides; the built-ins win, as they did when they were substituted
+// first. promptFileTemplate fills them all in one pass over the template,
+// so a file's content (inserted for [[CONTENT]]) is never rescanned and its
+// own [[...]] placeholders reach the model as written.
+func promptBatchVars(vars map[string]string, path, content string, index, total int) map[string]string {
+	merged := make(map[string]string, len(vars)+len(promptBatchBuiltIns))
+	for k, v := range vars {
+		merged[k] = v
 	}
-	return missing
+	base := filepath.Base(path)
+	merged["CONTENT"] = content
+	merged["FILENAME"] = base
+	merged["FILEPATH"] = path
+	merged["EXTENSION"] = filepath.Ext(base)
+	merged["DIRNAME"] = filepath.Dir(path)
+	merged["INDEX"] = fmt.Sprintf("%d", index)
+	merged["TOTAL"] = fmt.Sprintf("%d", total)
+	return merged
+}
+
+// promptBatchMissingVars lists the custom placeholders a batch template
+// needs that no --var fills: the built-ins each file provides are never
+// missing, and a provided custom var is not missing either.
+func promptBatchMissingVars(template string, vars map[string]string) []string {
+	provided := make(map[string]string, len(vars)+len(promptBatchBuiltIns))
+	for k, v := range vars {
+		provided[k] = v
+	}
+	for k := range promptBatchBuiltIns {
+		provided[k] = ""
+	}
+	return unfilledPromptVars(template, provided)
 }
 
 // runPromptBatch runs the template once per file, in parallel, and prints
@@ -650,7 +694,7 @@ func runPromptBatch(cmd *cobra.Command, config *llmapi.APIConfig, client *llmapi
 		return fmt.Errorf("no files to process")
 	}
 	if missing := promptBatchMissingVars(template, vars); len(missing) > 0 {
-		return output.UsageError(fmt.Errorf("template variable(s) not provided: %s", strings.Join(missing, ", ")))
+		return output.UsageError(fmt.Errorf("prompt variable(s) not provided: %s", strings.Join(missing, ", ")))
 	}
 	// The output directory is created before any model call, so a path that
 	// cannot hold the answers is the caller's to fix, not a per-file
@@ -659,26 +703,40 @@ func runPromptBatch(cmd *cobra.Command, config *llmapi.APIConfig, client *llmapi
 		return output.UsageError(fmt.Errorf("cannot create --output-dir: %w", err))
 	}
 
-	items := make([]interface{}, len(files))
-	for i, f := range files {
-		items[i] = f
+	// The files the run processes: the entries the wildcard name guard did
+	// not skip. INDEX and TOTAL count these, the files the template runs on;
+	// a guard-skipped match is not one of them.
+	var items []interface{}
+	for _, e := range files {
+		if e.skip == "" {
+			items = append(items, e.path)
+		}
 	}
 	// indexOf names each file's 1-based position for [[INDEX]]; the items
 	// are unique after dedup, so the path is the key.
-	indexOf := make(map[string]int, len(files))
-	for i, f := range files {
-		indexOf[f] = i + 1
+	indexOf := make(map[string]int, len(items))
+	for i, item := range items {
+		indexOf[item.(string)] = i + 1
 	}
 	processor := llmapi.NewBatchProcessor(client, promptParallel)
 	results := processor.ProcessItems(cmd.Context(), items, func(ctx context.Context, c *llmapi.LLMClient, item interface{}) (interface{}, error) {
 		path := item.(string)
-		return processPromptFile(ctx, config, c, template, vars, path, indexOf[path], len(files))
+		return processPromptFile(ctx, config, c, template, vars, path, indexOf[path], len(items))
 	})
 
-	// ProcessItems returns the results in the input order (indexed, not
-	// finish order), so the list a caller reads names the files as given.
+	// The entries keep the input order: a guard-skipped match is a skipped
+	// row where it matched, and the processed rows follow the items' order,
+	// which ProcessItems returns indexed, not finish order.
 	batch := PromptBatchResult{TotalFiles: len(files), Results: make([]PromptFileResult, 0, len(files))}
-	for _, r := range results {
+	next := 0
+	for _, e := range files {
+		if e.skip != "" {
+			batch.SkippedFiles++
+			batch.Results = append(batch.Results, PromptFileResult{File: e.path, Status: "skipped", Error: "skipped: " + e.skip})
+			continue
+		}
+		r := results[next]
+		next++
 		fileRes, _ := r.Output.(PromptFileResult)
 		if r.Error != nil {
 			// processPromptFile reports a failed file as an output value
@@ -701,6 +759,9 @@ func runPromptBatch(cmd *cobra.Command, config *llmapi.APIConfig, client *llmapi
 			batch.FailedFiles++
 		}
 		batch.Results = append(batch.Results, fileRes)
+	}
+	if batch.ProcessedFiles == 0 && batch.FailedFiles == 0 && batch.SkippedFiles > 0 {
+		batch.Error = fmt.Sprintf("no files to process: all %d matched files were skipped as dotfiles or credential-named files; name a file explicitly in --files to read it", batch.SkippedFiles)
 	}
 
 	if batch.FailedFiles > 0 {
@@ -729,20 +790,37 @@ func runPromptBatch(cmd *cobra.Command, config *llmapi.APIConfig, client *llmapi
 	return nil
 }
 
+// promptBatchEntry is one file of a batch run: process it, or skip it with
+// the reason (a wildcard match the name guard refused).
+type promptBatchEntry struct {
+	path string
+	skip string // "" to process; otherwise why the file is skipped
+}
+
 // promptBatchFiles collects the files a batch run is to process: each --files
 // entry (comma-separated, wildcards expanded) plus every --glob match,
-// deduplicated in first-seen order.
-func promptBatchFiles() ([]string, error) {
-	var files []string
+// deduplicated in first-seen order. A wildcard or glob match that is a
+// dotfile or credential-shaped name is skipped: a wildcard can match .env
+// or credentials.json without anyone choosing it, so those matches are
+// guarded the way extract-relevant's directory runs guard them, while a
+// file named explicitly (no wildcard) keeps today's behaviour: the caller
+// spelled it out.
+func promptBatchFiles() ([]promptBatchEntry, error) {
+	var files []promptBatchEntry
 	seen := map[string]bool{}
-	add := func(paths []string) {
-		for _, p := range paths {
-			p = filepath.Clean(p)
-			if !seen[p] {
-				seen[p] = true
-				files = append(files, p)
+	add := func(path string, guarded bool) {
+		path = filepath.Clean(path)
+		if seen[path] {
+			return
+		}
+		seen[path] = true
+		if guarded {
+			if reason := wildcardNameSkip(path); reason != "" {
+				files = append(files, promptBatchEntry{path: path, skip: reason})
+				return
 			}
 		}
+		files = append(files, promptBatchEntry{path: path})
 	}
 	for _, entry := range promptFiles {
 		for _, path := range strings.Split(entry, ",") {
@@ -755,13 +833,15 @@ func promptBatchFiles() ([]string, error) {
 				if err != nil {
 					return nil, output.UsageError(fmt.Errorf("invalid file pattern %q: %w", path, err))
 				}
-				add(matches)
+				for _, m := range matches {
+					add(m, true)
+				}
 				continue
 			}
 			if _, err := os.Stat(path); err != nil {
 				return nil, output.UsageError(fmt.Errorf("cannot read %s: %w", path, err))
 			}
-			add([]string{path})
+			add(path, false)
 		}
 	}
 	if promptGlob != "" {
@@ -769,9 +849,26 @@ func promptBatchFiles() ([]string, error) {
 		if err != nil {
 			return nil, output.UsageError(fmt.Errorf("invalid glob pattern: %w", err))
 		}
-		add(matches)
+		for _, m := range matches {
+			add(m, true)
+		}
 	}
 	return files, nil
+}
+
+// wildcardNameSkip reports why a wildcard or glob match is not sent to the
+// model, or "" to read it: a dotfile, or a name shaped like a credential.
+// It mirrors the name rules extract-relevant's directory runs apply
+// (isCredentialName); a file named explicitly in --files is never guarded.
+func wildcardNameSkip(path string) string {
+	name := filepath.Base(path)
+	switch {
+	case strings.HasPrefix(name, "."):
+		return "dotfile"
+	case isCredentialName(name):
+		return "credential-named file"
+	}
+	return ""
 }
 
 // processPromptFile runs the template on one file: read it, build the
@@ -808,18 +905,10 @@ func processPromptFile(ctx context.Context, config *llmapi.APIConfig, client *ll
 	return res, nil
 }
 
-// promptFileTemplate fills the batch built-ins and then the custom vars.
+// promptFileTemplate fills the batch built-ins and the custom vars in one
+// pass over the template.
 func promptFileTemplate(template, path, content string, vars map[string]string, index, total int) string {
-	base := filepath.Base(path)
-	out := template
-	out = strings.ReplaceAll(out, "[[CONTENT]]", content)
-	out = strings.ReplaceAll(out, "[[FILENAME]]", base)
-	out = strings.ReplaceAll(out, "[[FILEPATH]]", path)
-	out = strings.ReplaceAll(out, "[[EXTENSION]]", filepath.Ext(base))
-	out = strings.ReplaceAll(out, "[[DIRNAME]]", filepath.Dir(path))
-	out = strings.ReplaceAll(out, "[[INDEX]]", fmt.Sprintf("%d", index))
-	out = strings.ReplaceAll(out, "[[TOTAL]]", fmt.Sprintf("%d", total))
-	return substitutePromptVars(out, vars)
+	return substitutePromptVars(template, promptBatchVars(vars, path, content, index, total))
 }
 
 // promptBatchOutputPath names the output file for input: --output-pattern

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // promptEndpoint is one request the fake model endpoint saw.
@@ -869,5 +870,315 @@ func TestPromptBatchBadPatternIsAUsageError(t *testing.T) {
 	}
 	if len(calls()) != 0 {
 		t.Errorf("the model was called despite the usage errors")
+	}
+}
+
+// Defends the single-pass substitution: a batch file's own [[...]]
+// placeholders are its content, sent to the model exactly as written — a
+// --var of the same name must not rewrite the bytes under review — and a
+// variable whose value holds [[...]] is data, never rescanned, so the result
+// cannot depend on map iteration order.
+func TestPromptSubstitutionIsSinglePass(t *testing.T) {
+	srv, calls := fakePromptEndpoint(t, func(string) string { return "ok" })
+	pointPromptAt(t, srv)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	body := filepath.Join(src, "note.md")
+	if err := os.WriteFile(body, []byte("[[lang]] body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Batch: the file's own [[lang]] stays in the prompt even though a
+	// --var lang exists.
+	tpl := writePromptTemplate(t, dir, "review [[CONTENT]]")
+	code, out, _ := runPromptCmd(t, "prompt", "--template", tpl, "--files", body, "--var", "lang=Go", "--output-dir", filepath.Join(dir, "out"), "--json")
+	if code != 0 {
+		t.Fatalf("batch exited %d:\n%s", code, out)
+	}
+	seen := calls()
+	if len(seen) != 1 || !strings.Contains(seen[0].User, "[[lang]] body") || strings.Contains(seen[0].User, "Go") {
+		t.Fatalf("the file's own placeholder was rewritten before the model saw it: %+v", seen)
+	}
+
+	// Single: a value that itself holds a placeholder is substituted
+	// verbatim, deterministically — never filled from the other var, never
+	// an error that depends on map order.
+	valueTpl := writePromptTemplate(t, dir, "[[a]]")
+	code, out, _ = runPromptCmd(t, "prompt", "--template", valueTpl, "--var", "a=[[b]]", "--var", "b=x", "--json")
+	if code != 0 {
+		t.Fatalf("the verbatim-value run exited %d:\n%s", code, out)
+	}
+	seen = calls()
+	if len(seen) != 2 || seen[1].User != "[[b]]" {
+		t.Fatalf("the value's own placeholder did not reach the model verbatim: %+v", seen)
+	}
+
+	// A custom --var is filled in a batch template beside the built-ins:
+	// the missing check must consult the provided vars, not flag every
+	// placeholder the template names.
+	bothTpl := writePromptTemplate(t, dir, "Language: [[lang]]\n[[CONTENT]]")
+	code, out, _ = runPromptCmd(t, "prompt", "--template", bothTpl, "--files", body, "--var", "lang=Go", "--output-dir", filepath.Join(dir, "out2"), "--json")
+	if code != 0 {
+		t.Fatalf("a batch template with a provided custom var exited %d:\n%s", code, out)
+	}
+	seen = calls()
+	if len(seen) != 3 || !strings.Contains(seen[2].User, "Language: Go") {
+		t.Fatalf("the provided custom var was not filled into the batch template: %+v", seen)
+	}
+}
+
+// Defends --var against being parsed and then silently ignored: it fills
+// placeholders in --prompt text and --file content too, and an unfilled
+// placeholder in any source is a usage error before any model call, never a
+// success that sent the literal [[name]].
+func TestPromptVarAppliesToEverySource(t *testing.T) {
+	srv, calls := fakePromptEndpoint(t, func(string) string { return "ok" })
+	pointPromptAt(t, srv)
+	dir := t.TempDir()
+	q := filepath.Join(dir, "q.txt")
+	if err := os.WriteFile(q, []byte("Summarize [[topic]]"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out, _ := runPromptCmd(t, "prompt", "--prompt", "Summarize [[file]]", "--var", "file=notes.md", "--json")
+	if code != 0 {
+		t.Fatalf("--prompt with --var exited %d:\n%s", code, out)
+	}
+	if seen := calls(); len(seen) != 1 || seen[0].User != "Summarize notes.md" {
+		t.Fatalf("--var was not substituted into the --prompt text: %+v", seen)
+	}
+
+	code, out, _ = runPromptCmd(t, "prompt", "--file", q, "--var", "topic=retry behaviour", "--json")
+	if code != 0 {
+		t.Fatalf("--file with --var exited %d:\n%s", code, out)
+	}
+	if seen := calls(); len(seen) != 2 || seen[1].User != "Summarize retry behaviour" {
+		t.Fatalf("--var was not substituted into the --file content: %+v", seen)
+	}
+
+	code, out, _ = runPromptCmd(t, "prompt", "--prompt", "Summarize [[file]]", "--json")
+	if code != 2 || !strings.Contains(out, "file") {
+		t.Fatalf("an unfilled placeholder in --prompt is not a usage error (exit %d):\n%s", code, out)
+	}
+	if seen := calls(); len(seen) != 2 {
+		t.Fatalf("the literal placeholder was sent to the model: %+v", seen)
+	}
+}
+
+// Defends the wildcard name guard: a --glob or wildcard --files match that
+// is a dotfile or credential-shaped name is skipped with the reason and its
+// bytes never reach the model, while a file named explicitly (no wildcard)
+// is still read, as the caller spelled it out.
+func TestPromptBatchSkipsCredentialWildcardMatches(t *testing.T) {
+	srv, calls := fakePromptEndpoint(t, func(string) string { return "ok" })
+	pointPromptAt(t, srv)
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"a.md":             "plain a",
+		"b.md":             "plain b",
+		".env":             "SECRET=env",
+		"credentials.json": "SECRET=json",
+	} {
+		if err := os.WriteFile(filepath.Join(src, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tpl := writePromptTemplate(t, root, "[[CONTENT]]")
+
+	code, out, _ := runPromptCmd(t, "prompt", "--template", tpl, "--glob", filepath.Join(src, "*"), "--output-dir", filepath.Join(root, "out"), "--json")
+	b := decodePromptBatchResult(t, out)
+	if code != 0 || b.TotalFiles != 4 || b.ProcessedFiles != 2 || b.SkippedFiles != 2 {
+		t.Fatalf("the guarded glob run did not process two and skip two (exit %d):\n%s", code, out)
+	}
+	for _, r := range b.Results {
+		switch filepath.Base(r.File) {
+		case ".env", "credentials.json":
+			if r.Status != "skipped" || r.Error == "" {
+				t.Errorf("the guarded match %s is not a skipped row with a reason: %+v", r.File, r)
+			}
+		default:
+			if r.Status != "success" {
+				t.Errorf("the plain file %s was not processed: %+v", r.File, r)
+			}
+		}
+	}
+	for _, seen := range calls() {
+		if strings.Contains(seen.User, "SECRET") {
+			t.Fatalf("a wildcard match sent a secret-named file to the model: %+v", seen)
+		}
+	}
+
+	// A wildcard inside --files is guarded the same way.
+	code, out, _ = runPromptCmd(t, "prompt", "--template", tpl, "--files", filepath.Join(src, "*"), "--output-dir", filepath.Join(root, "out2"), "--json")
+	b = decodePromptBatchResult(t, out)
+	if code != 0 || b.ProcessedFiles != 2 || b.SkippedFiles != 2 {
+		t.Fatalf("a wildcard --files entry is not guarded like --glob (exit %d):\n%s", code, out)
+	}
+	for _, seen := range calls() {
+		if strings.Contains(seen.User, "SECRET") {
+			t.Fatalf("a --files wildcard sent a secret-named file to the model: %+v", seen)
+		}
+	}
+
+	// A glob whose every match is guarded fails the run saying so, with the
+	// skipped rows still listed, never an empty success.
+	code, out, _ = runPromptCmd(t, "prompt", "--template", tpl, "--glob", filepath.Join(src, ".e*"), "--output-dir", filepath.Join(root, "out4"), "--json")
+	b = decodePromptBatchResult(t, out)
+	if code != 1 || b.ProcessedFiles != 0 || b.SkippedFiles != 1 || !strings.Contains(b.Error, "no files to process") {
+		t.Fatalf("an all-skipped glob did not fail naming the skips (exit %d):\n%s", code, out)
+	}
+
+	// An explicitly named file keeps today's behaviour: the caller chose it.
+	before := len(calls())
+	code, out, _ = runPromptCmd(t, "prompt", "--template", tpl, "--files", filepath.Join(src, ".env"), "--output-dir", filepath.Join(root, "out3"), "--json")
+	b = decodePromptBatchResult(t, out)
+	if code != 0 || b.ProcessedFiles != 1 || b.SkippedFiles != 0 {
+		t.Fatalf("an explicitly named dotfile was not read (exit %d):\n%s", code, out)
+	}
+	if seen := calls(); len(seen) != before+1 || !strings.Contains(seen[len(seen)-1].User, "SECRET=env") {
+		t.Fatalf("the explicitly named .env did not reach the model: %+v", seen)
+	}
+}
+
+// Defends --timeout: an endpoint that stalls past the per-attempt deadline
+// fails the run with a timeout error and a non-zero exit, and the run ends
+// at the deadline, not at the endpoint's stall.
+func TestPromptTimeoutFailsTheAttempt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Hold the answer past the 1 s deadline the run sets, so the
+		// attempt dies on the deadline, not on the endpoint answering.
+		select {
+		case <-time.After(3 * time.Second):
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(srv.Close)
+	pointPromptAt(t, srv)
+
+	start := time.Now()
+	code, out, _ := runPromptCmd(t, "prompt", "--prompt", "slow question", "--timeout", "1", "--json")
+	elapsed := time.Since(start)
+	r := decodePromptResult(t, out)
+	if code != 1 || r.Status != "failed" {
+		t.Fatalf("a stalled attempt did not fail the run (exit %d):\n%s", code, out)
+	}
+	if !strings.Contains(strings.ToLower(r.Error), "deadline") {
+		t.Fatalf("the error does not name the timeout: %q", r.Error)
+	}
+	if r.Attempts != 1 {
+		t.Errorf("attempts = %d, want 1", r.Attempts)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("the run took %v, past the 1 s deadline it should have died on", elapsed)
+	}
+}
+
+// Defends --cache-ttl: an entry older than the TTL is not served — the run
+// makes a fresh model call — while a TTL that still covers the age is.
+func TestPromptCacheTTLExpiry(t *testing.T) {
+	var n atomic.Int32
+	srv, _ := fakePromptEndpoint(t, func(string) string {
+		return fmt.Sprintf("answer %d", n.Add(1))
+	})
+	pointPromptAt(t, srv)
+	cache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cache)
+
+	run := func(ttl int) PromptResult {
+		code, out, _ := runPromptCmd(t, "prompt", "--prompt", "same question", "--cache", "--cache-ttl", fmt.Sprint(ttl), "--json")
+		if code != 0 {
+			t.Fatalf("cache run exited %d:\n%s", code, out)
+		}
+		return decodePromptResult(t, out)
+	}
+
+	if r := run(3600); r.Cached || r.Response != "answer 1" {
+		t.Fatalf("the first run is not a model answer: %+v", r)
+	}
+
+	// Age the entry two hours: a TTL that still covers it serves it, a
+	// shorter one forces a fresh model call.
+	entries, err := os.ReadDir(filepath.Join(cache, "llm-extract", "prompt"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("no cache entry to age: %v %v", entries, err)
+	}
+	entry := filepath.Join(cache, "llm-extract", "prompt", entries[0].Name())
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(entry, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if r := run(86400); !r.Cached || r.Response != "answer 1" {
+		t.Fatalf("an entry within the TTL was not served from the cache: %+v", r)
+	}
+	fresh := run(3600)
+	if fresh.Cached || fresh.Response != "answer 2" || fresh.ModelCalls == nil || *fresh.ModelCalls != 1 {
+		t.Fatalf("an expired entry was served instead of a fresh model call: %+v", fresh)
+	}
+	if n.Load() != 2 {
+		t.Errorf("the model was called %d times, want 2", n.Load())
+	}
+}
+
+// Defends the numeric and batch/flag combination guards: every one is a
+// usage error (exit 2) before any model call. Mutation-verified: these
+// paths had no test, so deleting a guard left the suite green.
+func TestPromptUsageErrorCombinations(t *testing.T) {
+	srv, calls := fakePromptEndpoint(t, func(string) string { return "x" })
+	pointPromptAt(t, srv)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tpl := writePromptTemplate(t, dir, "[[CONTENT]]")
+	file := filepath.Join(src, "f.md")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	q := filepath.Join(dir, "q.txt")
+	if err := os.WriteFile(q, []byte("q"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(dir, "out")
+	batch := []string{"--template", tpl, "--files", file, "--output-dir", outDir}
+	// plainTpl holds no placeholder, so the no-batch cases below can only
+	// fail through the combination guard they name, not through the
+	// unfilled-placeholder check.
+	plainTpl := writePromptTemplate(t, dir, "plain prompt")
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"timeout below 1", append([]string{"prompt"}, append(batch[:len(batch):len(batch)], "--timeout", "0")...)},
+		{"parallel below 1", append([]string{"prompt"}, append(batch[:len(batch):len(batch)], "--parallel", "0")...)},
+		{"cache-ttl below 1", append([]string{"prompt"}, append(batch[:len(batch):len(batch)], "--cache-ttl", "0")...)},
+		{"negative retries", []string{"prompt", "--prompt", "q", "--retries", "-1"}},
+		{"negative retry-delay", []string{"prompt", "--prompt", "q", "--retry-delay", "-1"}},
+		{"negative min-length", []string{"prompt", "--prompt", "q", "--min-length", "-1"}},
+		{"batch with --prompt", append([]string{"prompt"}, append(batch[:len(batch):len(batch)], "--prompt", "p")...)},
+		{"batch with --file", append([]string{"prompt"}, append(batch[:len(batch):len(batch)], "--file", q)...)},
+		{"batch with --output", append([]string{"prompt"}, append(batch[:len(batch):len(batch)], "-o", filepath.Join(dir, "o.md"))...)},
+		{"--output-dir without a batch", []string{"prompt", "--template", plainTpl, "--output-dir", outDir}},
+		{"--output-pattern without a batch", []string{"prompt", "--template", plainTpl, "--output-pattern", "{{name}}-out.md"}},
+		{"--parallel without a batch", []string{"prompt", "--template", plainTpl, "--parallel", "2"}},
+		{"--skip-existing without a batch", []string{"prompt", "--template", plainTpl, "--skip-existing"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out, _ := runPromptCmd(t, tc.args...)
+			if code != 2 {
+				t.Fatalf("exit %d, want 2:\n%s", code, out)
+			}
+			if n := len(calls()); n != 0 {
+				t.Fatalf("the model was called %d times despite the usage error", n)
+			}
+		})
 	}
 }
