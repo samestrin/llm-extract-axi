@@ -111,14 +111,19 @@ func TestFetchContextCancelInterruptsRetrySleep(t *testing.T) {
 func slowCancelServer(t *testing.T) (*httptest.Server, <-chan struct{}, *atomic.Int32) {
 	t.Helper()
 	started := make(chan struct{})
+	release := make(chan struct{})
 	var startOnce sync.Once
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
 		startOnce.Do(func() { close(started) })
-		<-r.Context().Done()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
 	}))
 	t.Cleanup(func() {
+		close(release)
 		srv.CloseClientConnections()
 		srv.Close()
 	})

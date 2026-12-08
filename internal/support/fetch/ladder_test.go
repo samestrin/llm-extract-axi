@@ -1,6 +1,7 @@
 package fetch
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -330,10 +331,10 @@ func TestLadderAutoWithoutTiersMatchesDirect(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			cfg := ladderConfig()
 			f := New(cfg)
-			f.sleep = func(int) {}
+			f.sleep = func(context.Context, int) error { return nil }
 			auto := f.Fetch(c.url, ViaAuto)
 			f2 := New(cfg)
-			f2.sleep = func(int) {}
+			f2.sleep = func(context.Context, int) error { return nil }
 			direct := f2.Fetch(c.url, ViaDirect)
 			if auto.Tier != direct.Tier || auto.Status != direct.Status {
 				t.Errorf("auto and direct disagree: %+v vs %+v", auto, direct)

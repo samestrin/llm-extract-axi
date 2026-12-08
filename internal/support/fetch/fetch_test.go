@@ -1,6 +1,7 @@
 package fetch
 
 import (
+	"context"
 	"errors"
 	"math"
 	"net/http"
@@ -95,7 +96,7 @@ func TestFetchChallengePageIsError(t *testing.T) {
 			}))
 			defer srv.Close()
 			f := New(&Config{Timeout: 5, MaxRetries: 2, UserAgent: "t"})
-			f.sleep = func(int) {}
+			f.sleep = func(context.Context, int) error { return nil }
 			res := f.Fetch(srv.URL, ViaDirect)
 			if !errors.Is(res.Err, ErrChallenge) {
 				t.Fatalf("want ErrChallenge, got %v", res.Err)
@@ -146,7 +147,7 @@ func TestFetchRetries(t *testing.T) {
 	}))
 	defer srv.Close()
 	f := New(&Config{Timeout: 5, MaxRetries: 2, UserAgent: "t"})
-	f.sleep = func(int) {}
+	f.sleep = func(context.Context, int) error { return nil }
 	if res := f.Fetch(srv.URL, ViaDirect); res.Err != nil || string(res.Body) != "ok" {
 		t.Fatalf("retry did not recover: %+v", res)
 	}
@@ -168,7 +169,7 @@ func TestFetchRetriesExhaustedIsError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }))
 	defer srv.Close()
 	f := New(&Config{Timeout: 5, MaxRetries: 1, UserAgent: "t"})
-	f.sleep = func(int) {}
+	f.sleep = func(context.Context, int) error { return nil }
 	if res := f.Fetch(srv.URL, ViaDirect); res.Err == nil {
 		t.Fatal("persistent 500 reported success")
 	}
@@ -266,7 +267,7 @@ func TestFetchBodyOverCapIsError(t *testing.T) {
 	}))
 	defer srv.Close()
 	f := New(&Config{Timeout: 5, MaxRetries: 2, UserAgent: "t", MaxBodyBytes: 100})
-	f.sleep = func(int) {}
+	f.sleep = func(context.Context, int) error { return nil }
 	res := f.Fetch(srv.URL, ViaDirect)
 	if !errors.Is(res.Err, ErrTooLarge) {
 		t.Fatalf("over-cap body not reported as ErrTooLarge: %+v", res)
