@@ -45,7 +45,7 @@ func TestMCPListsTools(t *testing.T) {
 	for _, tl := range res.Tools {
 		got[tl.Name] = true
 	}
-	for _, n := range []string{"fetch", "extract_links", "extract_relevant"} {
+	for _, n := range []string{"fetch", "extract_links", "extract_relevant", "prompt"} {
 		if !got[n] {
 			t.Errorf("tool %s not listed: %v", n, got)
 		}

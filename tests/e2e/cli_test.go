@@ -173,6 +173,48 @@ func TestCLIExtractRelevantModelErrorExitsNonZero(t *testing.T) {
 	}
 }
 
+// Defends the new prompt command across the process boundary: the real
+// binary runs a prompt against a fake OpenAI-compatible endpoint, checks the
+// answer in code, and a check still failed after the retry exits non-zero
+// with the reason on stdout, never a silent pass.
+func TestCLIPromptAnswerCheckFailsNonZero(t *testing.T) {
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"an answer without the word"}}]}`))
+	}))
+	defer llm.Close()
+	cmd := exec.Command(binary(t, "llm-extract"), "prompt", "--prompt", "say verdict",
+		"--must-contain", "verdict", "--retries", "1", "--retry-delay", "0", "--json")
+	cmd.Env = llmEnv("OPENAI_API_KEY=sk-test", "OPENAI_BASE_URL="+llm.URL, "OPENAI_MODEL=fake")
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err == nil {
+		t.Fatalf("a failed answer check exited 0; stdout=%q", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "verdict") || !strings.Contains(stdout.String(), "error") || stderr.Len() != 0 {
+		t.Errorf("stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+}
+
+// The success path through the same boundary: the answer comes back in the
+// TOON result with the model use accounted.
+func TestCLIPromptReturnsTheAnswer(t *testing.T) {
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"the answer"}}]}`))
+	}))
+	defer llm.Close()
+	cmd := exec.Command(binary(t, "llm-extract"), "prompt", "--prompt", "hi")
+	cmd.Env = llmEnv("OPENAI_API_KEY=sk-test", "OPENAI_BASE_URL="+llm.URL, "OPENAI_MODEL=fake")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("prompt exited non-zero: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "the answer") || !strings.Contains(string(out), "model_calls") {
+		t.Errorf("stdout=%q", string(out))
+	}
+}
+
 // Defends the AXI exit-code split across the process boundary: a malformed
 // invocation exits 2 and a command that ran and failed exits 1. A flat 1 for
 // both leaves a caller unable to tell a typo in a flag from an outage.
