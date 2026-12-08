@@ -21,7 +21,7 @@ func TestFetchSuccess(t *testing.T) {
 		_, _ = w.Write([]byte("hello"))
 	}))
 	defer srv.Close()
-	res := newTestFetcher().Fetch(srv.URL)
+	res := newTestFetcher().Fetch(srv.URL, ViaDirect)
 	if res.Err != nil {
 		t.Fatalf("unexpected error: %v", res.Err)
 	}
@@ -37,7 +37,7 @@ func TestFetchSendsUserAgent(t *testing.T) {
 		got = r.UserAgent()
 	}))
 	defer srv.Close()
-	newTestFetcher().Fetch(srv.URL)
+	newTestFetcher().Fetch(srv.URL, ViaDirect)
 	if got != "test-agent" {
 		t.Errorf("User-Agent = %q", got)
 	}
@@ -51,7 +51,7 @@ func TestFetchNon2xxIsError(t *testing.T) {
 			w.WriteHeader(code)
 			_, _ = w.Write([]byte("body"))
 		}))
-		res := newTestFetcher().Fetch(srv.URL)
+		res := newTestFetcher().Fetch(srv.URL, ViaDirect)
 		srv.Close()
 		if res.Err == nil {
 			t.Errorf("HTTP %d: no error", code)
@@ -96,7 +96,7 @@ func TestFetchChallengePageIsError(t *testing.T) {
 			defer srv.Close()
 			f := New(&Config{Timeout: 5, MaxRetries: 2, UserAgent: "t"})
 			f.sleep = func(int) {}
-			res := f.Fetch(srv.URL)
+			res := f.Fetch(srv.URL, ViaDirect)
 			if !errors.Is(res.Err, ErrChallenge) {
 				t.Fatalf("want ErrChallenge, got %v", res.Err)
 			}
@@ -117,7 +117,7 @@ func TestFetchLooseMarkerOn200IsNotChallenge(t *testing.T) {
 		_, _ = w.Write([]byte("Attention required: just a moment of your time"))
 	}))
 	defer srv.Close()
-	if res := newTestFetcher().Fetch(srv.URL); res.Err != nil {
+	if res := newTestFetcher().Fetch(srv.URL, ViaDirect); res.Err != nil {
 		t.Fatalf("ordinary page flagged: %v", res.Err)
 	}
 }
@@ -127,7 +127,7 @@ func TestFetchConnectionRefusedIsError(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	url := srv.URL
 	srv.Close()
-	res := newTestFetcher().Fetch(url)
+	res := newTestFetcher().Fetch(url, ViaDirect)
 	if res.Err == nil {
 		t.Fatal("refused connection reported success")
 	}
@@ -147,7 +147,7 @@ func TestFetchRetries(t *testing.T) {
 	defer srv.Close()
 	f := New(&Config{Timeout: 5, MaxRetries: 2, UserAgent: "t"})
 	f.sleep = func(int) {}
-	if res := f.Fetch(srv.URL); res.Err != nil || string(res.Body) != "ok" {
+	if res := f.Fetch(srv.URL, ViaDirect); res.Err != nil || string(res.Body) != "ok" {
 		t.Fatalf("retry did not recover: %+v", res)
 	}
 
@@ -157,7 +157,7 @@ func TestFetchRetries(t *testing.T) {
 		w.WriteHeader(404)
 	}))
 	defer srv404.Close()
-	f.Fetch(srv404.URL)
+	f.Fetch(srv404.URL, ViaDirect)
 	if hits != 1 {
 		t.Errorf("404 retried: %d hits", hits)
 	}
@@ -169,7 +169,7 @@ func TestFetchRetriesExhaustedIsError(t *testing.T) {
 	defer srv.Close()
 	f := New(&Config{Timeout: 5, MaxRetries: 1, UserAgent: "t"})
 	f.sleep = func(int) {}
-	if res := f.Fetch(srv.URL); res.Err == nil {
+	if res := f.Fetch(srv.URL, ViaDirect); res.Err == nil {
 		t.Fatal("persistent 500 reported success")
 	}
 }
@@ -181,7 +181,7 @@ func TestFetchFinalURL(t *testing.T) {
 	mux.HandleFunc("/b", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("b")) })
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
-	res := newTestFetcher().Fetch(srv.URL + "/a")
+	res := newTestFetcher().Fetch(srv.URL+"/a", ViaDirect)
 	if res.Err != nil || !strings.HasSuffix(res.FinalURL, "/b") {
 		t.Errorf("bad result: %+v", res)
 	}
@@ -189,7 +189,7 @@ func TestFetchFinalURL(t *testing.T) {
 
 // Defends an invalid URL: error, not a panic or empty result.
 func TestFetchBadURL(t *testing.T) {
-	if res := newTestFetcher().Fetch("http://[::1"); res.Err == nil {
+	if res := newTestFetcher().Fetch("http://[::1", ViaDirect); res.Err == nil {
 		t.Fatal("bad URL reported success")
 	}
 }
@@ -231,7 +231,7 @@ func TestFetchNegativeRetriesStillAttempts(t *testing.T) {
 		_, _ = w.Write([]byte("ok"))
 	}))
 	defer srv.Close()
-	res := New(&Config{Timeout: 5, MaxRetries: -1, UserAgent: "t"}).Fetch(srv.URL)
+	res := New(&Config{Timeout: 5, MaxRetries: -1, UserAgent: "t"}).Fetch(srv.URL, ViaDirect)
 	if res == nil || res.Err != nil || string(res.Body) != "ok" {
 		t.Fatalf("bad result: %+v", res)
 	}
@@ -245,7 +245,7 @@ func TestFetchTruncatedBodyIsError(t *testing.T) {
 		_, _ = w.Write([]byte("short"))
 	}))
 	defer srv.Close()
-	res := newTestFetcher().Fetch(srv.URL)
+	res := newTestFetcher().Fetch(srv.URL, ViaDirect)
 	if res.Err == nil || !strings.Contains(res.Err.Error(), "read body") {
 		t.Fatalf("truncated body not an error: %+v", res)
 	}
@@ -267,7 +267,7 @@ func TestFetchBodyOverCapIsError(t *testing.T) {
 	defer srv.Close()
 	f := New(&Config{Timeout: 5, MaxRetries: 2, UserAgent: "t", MaxBodyBytes: 100})
 	f.sleep = func(int) {}
-	res := f.Fetch(srv.URL)
+	res := f.Fetch(srv.URL, ViaDirect)
 	if !errors.Is(res.Err, ErrTooLarge) {
 		t.Fatalf("over-cap body not reported as ErrTooLarge: %+v", res)
 	}
@@ -292,7 +292,7 @@ func TestFetchBodyAtCapSucceeds(t *testing.T) {
 		_, _ = w.Write([]byte(strings.Repeat("y", 100)))
 	}))
 	defer srv.Close()
-	res := New(&Config{Timeout: 5, MaxRetries: 0, UserAgent: "t", MaxBodyBytes: 100}).Fetch(srv.URL)
+	res := New(&Config{Timeout: 5, MaxRetries: 0, UserAgent: "t", MaxBodyBytes: 100}).Fetch(srv.URL, ViaDirect)
 	if res.Err != nil {
 		t.Fatalf("body at the cap errored: %v", res.Err)
 	}
@@ -307,7 +307,7 @@ func TestFetchBodyJustUnderCapSucceeds(t *testing.T) {
 		_, _ = w.Write([]byte(strings.Repeat("z", 99)))
 	}))
 	defer srv.Close()
-	res := New(&Config{Timeout: 5, MaxRetries: 0, UserAgent: "t", MaxBodyBytes: 100}).Fetch(srv.URL)
+	res := New(&Config{Timeout: 5, MaxRetries: 0, UserAgent: "t", MaxBodyBytes: 100}).Fetch(srv.URL, ViaDirect)
 	if res.Err != nil || res.Bytes != 99 {
 		t.Errorf("under-cap body wrong: %+v", res)
 	}
@@ -325,7 +325,7 @@ func TestFetchZeroMaxBytesUsesDefault(t *testing.T) {
 	if got := f.maxBytes(); got != DefaultMaxBodyBytes {
 		t.Errorf("maxBytes() = %d, want default %d", got, DefaultMaxBodyBytes)
 	}
-	if res := f.Fetch(srv.URL); res.Err != nil || string(res.Body) != "ok" {
+	if res := f.Fetch(srv.URL, ViaDirect); res.Err != nil || string(res.Body) != "ok" {
 		t.Errorf("default cap broke a normal body: %+v", res)
 	}
 	if g := New(nil); g.maxBytes() != DefaultMaxBodyBytes {
@@ -357,7 +357,7 @@ func TestFetchNon2xxOverCapReportsStatus(t *testing.T) {
 		_, _ = w.Write([]byte(strings.Repeat("e", 200)))
 	}))
 	defer srv.Close()
-	res := New(&Config{Timeout: 5, MaxRetries: 0, UserAgent: "t", MaxBodyBytes: 100}).Fetch(srv.URL)
+	res := New(&Config{Timeout: 5, MaxRetries: 0, UserAgent: "t", MaxBodyBytes: 100}).Fetch(srv.URL, ViaDirect)
 	if res.Err == nil {
 		t.Fatal("404 over cap reported success")
 	}
@@ -380,7 +380,7 @@ func TestFetchChallengeOverCapStillChallenge(t *testing.T) {
 		_, _ = w.Write([]byte("<div id=\"challenge-platform\"></div>" + strings.Repeat("p", 200)))
 	}))
 	defer srv.Close()
-	res := New(&Config{Timeout: 5, MaxRetries: 2, UserAgent: "t", MaxBodyBytes: 100}).Fetch(srv.URL)
+	res := New(&Config{Timeout: 5, MaxRetries: 2, UserAgent: "t", MaxBodyBytes: 100}).Fetch(srv.URL, ViaDirect)
 	if !errors.Is(res.Err, ErrChallenge) {
 		t.Fatalf("over-cap challenge lost: want ErrChallenge, got %v", res.Err)
 	}
@@ -395,7 +395,7 @@ func TestFetchHugeCapDoesNotOverflow(t *testing.T) {
 		_, _ = w.Write([]byte("ok"))
 	}))
 	defer srv.Close()
-	res := New(&Config{Timeout: 5, MaxRetries: 0, UserAgent: "t", MaxBodyBytes: math.MaxInt64}).Fetch(srv.URL)
+	res := New(&Config{Timeout: 5, MaxRetries: 0, UserAgent: "t", MaxBodyBytes: math.MaxInt64}).Fetch(srv.URL, ViaDirect)
 	if res.Err != nil {
 		t.Fatalf("huge cap errored: %v", res.Err)
 	}

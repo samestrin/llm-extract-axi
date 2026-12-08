@@ -735,3 +735,49 @@ func builtToolFlags(t *testing.T) map[string]map[string]bool {
 	}
 	return built
 }
+
+// Defends the fetch routing passthrough: via, the tier URLs and the two
+// boolean opt-outs reach the CLI flags of the same name, so an MCP caller
+// can pick a tier the same way the CLI does. The CLI keeps every check (a
+// bad via, a forced tier with no URL), so the server holds no logic of its
+// own.
+func TestFetchToolPassesRoutingThrough(t *testing.T) {
+	build := func(name, in string) []string {
+		t.Helper()
+		var a args
+		if err := json.Unmarshal([]byte(in), &a); err != nil {
+			t.Fatal(err)
+		}
+		for _, tl := range tools {
+			if tl.name == name {
+				got, err := tl.build(a)
+				if err != nil {
+					t.Fatalf("%s build: %v", name, err)
+				}
+				return got
+			}
+		}
+		t.Fatalf("no %s tool", name)
+		return nil
+	}
+	if got := build("fetch", `{"url":"http://x","via":"flaresolverr","flaresolverr":"http://f:1"}`); !reflect.DeepEqual(got, []string{"fetch", "--via", "flaresolverr", "--flaresolverr", "http://f:1", "--", "http://x"}) {
+		t.Fatalf("via/flaresolverr do not reach the CLI: %v", got)
+	}
+	if got := build("fetch", `{"url":"http://x","proxy":"http://p:1","flaresolverr_proxy":"http://r:1","flaresolverr_no_proxy":true,"no_fallback":true}`); !reflect.DeepEqual(got, []string{"fetch", "--proxy", "http://p:1", "--flaresolverr-proxy", "http://r:1", "--no-fallback", "--flaresolverr-no-proxy", "--", "http://x"}) {
+		t.Fatalf("the tier flags do not reach the CLI: %v", got)
+	}
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "docs", "output.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	i := strings.Index(s, "## Through llm-extract-mcp")
+	if i < 0 {
+		t.Fatal("docs/output.md has no Through llm-extract-mcp section")
+	}
+	for _, want := range []string{"`via` to `--via`", "`no_fallback` to `--no-fallback`", "`flaresolverr_proxy` to `--flaresolverr-proxy`"} {
+		if !strings.Contains(s[i:], want) {
+			t.Errorf("docs/output.md's MCP paragraph does not record that the fetch tool passes %s", want)
+		}
+	}
+}

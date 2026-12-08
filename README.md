@@ -119,7 +119,7 @@ To read a page's main content rather than its markup, ask for Markdown:
 llm-extract fetch https://go.dev/doc/ --format markdown --plain
 ```
 
-That is still one direct HTTP GET with no model call: the body is the page's main content as Markdown, `bytes` and the cut describe the Markdown, `source_bytes` is the size of the fetched HTML, and `title`/`byline` come from the page. A page that is not HTML, or has no main content (for example one that builds it with JavaScript), exits 1 with that reason; it is never an empty body.
+That is still one HTTP fetch with no model call: the body is the page's main content as Markdown, `bytes` and the cut describe the Markdown, `source_bytes` is the size of the fetched HTML, and `title`/`byline` come from the page. A page that is not HTML, or has no main content (for example one that builds it with JavaScript), exits 1 with that reason; it is never an empty body.
 
 Then ask for only what you need instead of the whole page:
 
@@ -141,7 +141,7 @@ llm-extract extract-relevant --path ./product.md --context "price and release da
 
 | Command | What it does |
 | --- | --- |
-| `llm-extract fetch <url>` | Download a URL with a direct HTTP GET; print a TOON envelope with the first 4096 bytes of the body, or with `--format markdown` the main content of an HTML page as Markdown |
+| `llm-extract fetch <url>` | Download a URL; print a TOON envelope with the first 4096 bytes of the body, or with `--format markdown` the main content of an HTML page as Markdown. Direct HTTP by default, with the llm-tools fallback ladder (`--via auto`, a rotating proxy, FlareSolverr) when a tier is configured |
 | `llm-extract extract-links --url <url>` | Extract a page's links, ranked, each with text, score and section |
 | `llm-extract extract-relevant --path <path> --context <text>` | Pull the parts of files, a directory or a URL relevant to the context, using a model; `--schema` returns validated JSON instead |
 | `llm-extract setup` | Register llm-extract with Claude Code, Codex and OpenCode in a project; `--target` picks the agents |
@@ -191,10 +191,14 @@ The model client is configured entirely through environment variables:
 | `FETCH_TIMEOUT` | `30` | Per-attempt timeout in seconds for `fetch` |
 | `FETCH_MAX_RETRIES` | `2` | Retries on connection errors and 5xx for `fetch` |
 | `FETCH_USER_AGENT` | unset | Override the request User-Agent for `fetch` |
+| `FETCH_PROXY_URL` | unset | Rotating proxy gateway for `fetch` (IP-level blocks); e.g. `http://user:pass@host:port` |
+| `FETCH_FLARESOLVERR_URL` | unset | FlareSolverr endpoint for `fetch` (Cloudflare/JS challenge pages); e.g. `http://localhost:8191` |
+| `FETCH_FLARESOLVERR_PROXY_URL` | unset | Proxy for the FlareSolverr render only |
+| `FETCH_FLARESOLVERR_NO_PROXY` | unset | Keep the FlareSolverr render direct (1/true/yes/on) |
 
 The client speaks the OpenAI-compatible chat completions API. An `ANTHROPIC_API_KEY` is never sent to the OpenAI default: with that key and no `OPENAI_BASE_URL`, `extract-relevant` stops before any model call with a usage error (exit 2) that names `OPENAI_BASE_URL`, and `extract-links --context` makes no model call and reports the same error beside its unranked links, also exit 2. A missing API key is the same class of error, exit 2, because retrying unchanged cannot help: always in `extract-relevant`, and in `extract-links --context` when the page has links to rank (a page with none needs no model and exits 0). Set `OPENAI_BASE_URL` to the OpenAI-compatible endpoint the key belongs to. The home view reports the same problem as `api_config_error`.
 
-On `fetch`, the flags `--max-bytes`, `--timeout`, `--retries` and `--user-agent` override the matching variable.
+On `fetch`, the flags `--max-bytes`, `--timeout`, `--retries`, `--user-agent`, `--proxy`, `--flaresolverr`, `--flaresolverr-proxy` and `--flaresolverr-no-proxy` override the matching variable. Routing is picked with `--via auto|direct|proxy|flaresolverr` (default `auto`; `--no-fallback` is an alias for `--via direct`): the direct HTTP GET is tried first, an IP-level block (403/429/5xx or a connection failure) is retried through the rotating proxy, and a Cloudflare/JS challenge page is rendered by FlareSolverr. With neither proxy nor FlareSolverr configured, a fetch is exactly the plain direct GET. `--via proxy` or `--via flaresolverr` with no URL is a usage error (exit 2) naming the missing variable or flag. The envelope's `tier` field says which tier served the page. Proxy credentials (`user:pass` in a proxy URL) are never printed: any `user:pass` in a URL in an output, error or log line is masked, and for the FlareSolverr render the credentials are sent to FlareSolverr as separate username and password fields, because a browser rejects a proxy URL that carries them.
 
 ## Output and exit codes
 
@@ -227,7 +231,7 @@ The separate token benchmark answers what an agent reads instead: across the 8 r
 
 ## How it works
 
-`extract-relevant` and `extract-links` are lifted from `llm-data` and behave as they did there. `fetch` is ported from `llm-tools`, direct tier only.
+`extract-relevant` and `extract-links` are lifted from `llm-data` and behave as they did there. `fetch` is ported from `llm-tools`, including its fallback ladder (direct HTTP, rotating proxy, FlareSolverr).
 
 This is the one tool in the family that may go to the network or spend money on a model, and it says which:
 
@@ -242,7 +246,7 @@ See [VISION.md](VISION.md) for what the tool is for and what it is not.
 
 ## Limits
 
-- `fetch` is a direct HTTP GET only: there is no proxy or browser tier, so a page behind a JavaScript or Cloudflare challenge fails with the reason instead of returning the challenge page.
+- `fetch` uses the fallback ladder only when a tier is configured (`--via`, `FETCH_PROXY_URL`, `FETCH_FLARESOLVERR_URL`): with neither set there is no proxy or browser tier, so a page behind a JavaScript or Cloudflare challenge fails with the reason instead of returning the challenge page.
 - `--format` takes `raw` (the default, the body as received) or `markdown` (the main content of an HTML page as Markdown, no model); `text` is rejected (exit 2). `--format markdown` needs an HTML page with main content: a page that is not HTML, or one with no main content (such as a login wall or a page built by JavaScript), exits 1 with the reason instead of printing an empty body.
 - A response body larger than the size cap (`FETCH_MAX_BYTES`, default 16 MiB) is an error, not a truncated page.
 - The model reads a bounded input: `extract-relevant` reads each input in chunks that each fit one 30,000-byte prompt with its context header, and `--max-chunks` (default 8) bounds how many chunks of each input are sent — one model call per chunk, counted in `model_calls`. Content past the bound is not read; the result carries a `truncated` note and a `help[]` step naming a raised `--max-chunks`. `extract-links --context` ranks only the first 100 links in a prompt cut at 25,000 bytes, also with a `truncated` note. These are input limits on what the model reads, not output truncation; the model commands have no `--full`.
