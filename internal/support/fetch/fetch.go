@@ -8,6 +8,7 @@
 package fetch
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -164,7 +165,7 @@ var strongChallengeMarkers = []string{
 type Fetcher struct {
 	cfg *Config
 	// sleep waits before retry number attempt+1; replaced in tests.
-	sleep func(attempt int)
+	sleep func(ctx context.Context, attempt int) error
 	// newProxyClient builds the proxy-tier client; replaced in tests to
 	// inject a transport whose errors quote the proxy URL, which Go's own
 	// client errors never do.
@@ -176,8 +177,15 @@ func New(cfg *Config) *Fetcher {
 	if cfg == nil {
 		cfg = LoadConfig()
 	}
-	return &Fetcher{cfg: cfg, sleep: func(attempt int) {
-		time.Sleep(time.Duration(attempt+1) * 500 * time.Millisecond)
+	return &Fetcher{cfg: cfg, sleep: func(ctx context.Context, attempt int) error {
+		timer := time.NewTimer(time.Duration(attempt+1) * 500 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}, newProxyClient: proxyClient}
 }
 
@@ -208,7 +216,13 @@ const (
 	kindTerminal                     // do not escalate (404, 401, 410, over the cap, ...)
 )
 
-// Fetch retrieves rawURL with the routing mode via (see the Via constants).
+// Fetch retrieves rawURL with a background context.
+func (f *Fetcher) Fetch(rawURL string, via string) *Result {
+	return f.FetchContext(context.Background(), rawURL, via)
+}
+
+// FetchContext retrieves rawURL with the routing mode via (see the Via
+// constants), stopping retries and escalation when ctx is done.
 //
 // ViaAuto runs the failure-type-routed ladder, as in llm-tools:
 //
@@ -219,24 +233,29 @@ const (
 // forced tier whose endpoint is unconfigured returns an error result naming
 // where the URL comes from. With neither proxy nor FlareSolverr configured,
 // ViaAuto is exactly the direct GET: every escalation branch is skipped.
-func (f *Fetcher) Fetch(rawURL string, via string) *Result {
+func (f *Fetcher) FetchContext(ctx context.Context, rawURL, via string) *Result {
 	switch via {
 	case ViaDirect:
-		return f.attemptDirect(rawURL)
+		return f.attemptDirect(ctx, rawURL)
 	case ViaProxy:
 		if f.cfg.ProxyURL == "" {
 			return &Result{URL: rawURL, Tier: TierProxy, Err: errors.New("--via proxy requires a proxy URL (FETCH_PROXY_URL or --proxy)")}
 		}
-		return f.attemptProxy(rawURL)
+		return f.attemptProxy(ctx, rawURL)
 	case ViaFlareSolverr:
 		if f.cfg.FlareSolverrURL == "" {
 			return &Result{URL: rawURL, Tier: TierFlareSolverr, Err: errors.New("--via flaresolverr requires a FlareSolverr URL (FETCH_FLARESOLVERR_URL or --flaresolverr)")}
 		}
-		return f.attemptFlareSolverrRetry(rawURL)
+		return f.attemptFlareSolverrRetry(ctx, rawURL)
 	}
 
 	// ViaAuto (and any unspecified value): the full ladder.
-	res := f.attemptDirect(rawURL)
+	res := f.attemptDirect(ctx, rawURL)
+	if err := ctx.Err(); err != nil {
+		res.Err = err
+		res.Body, res.Bytes = nil, 0
+		return res
+	}
 
 	switch classify(res) {
 	case kindOK, kindTerminal:
@@ -244,19 +263,24 @@ func (f *Fetcher) Fetch(rawURL string, via string) *Result {
 
 	case kindChallenge:
 		if f.cfg.FlareSolverrURL != "" {
-			return f.attemptFlareSolverrRetry(rawURL)
+			return f.attemptFlareSolverrRetry(ctx, rawURL)
 		}
 		return res
 
 	case kindBlocked:
 		if f.cfg.ProxyURL != "" {
-			pres := f.attemptProxy(rawURL)
+			pres := f.attemptProxy(ctx, rawURL)
+			if err := ctx.Err(); err != nil {
+				pres.Err = err
+				pres.Body, pres.Bytes = nil, 0
+				return pres
+			}
 			switch classify(pres) {
 			case kindOK, kindTerminal:
 				return pres
 			case kindChallenge:
 				if f.cfg.FlareSolverrURL != "" {
-					return f.attemptFlareSolverrRetry(rawURL)
+					return f.attemptFlareSolverrRetry(ctx, rawURL)
 				}
 				return pres
 			}
@@ -264,7 +288,7 @@ func (f *Fetcher) Fetch(rawURL string, via string) *Result {
 		}
 		// Last resort: a renderer can sometimes pass where raw IPs are blocked.
 		if f.cfg.FlareSolverrURL != "" {
-			return f.attemptFlareSolverrRetry(rawURL)
+			return f.attemptFlareSolverrRetry(ctx, rawURL)
 		}
 		return res
 	}
@@ -272,11 +296,11 @@ func (f *Fetcher) Fetch(rawURL string, via string) *Result {
 	return res
 }
 
-func (f *Fetcher) attemptDirect(rawURL string) *Result {
-	return f.doHTTP(&http.Client{Timeout: f.timeout()}, rawURL, TierDirect)
+func (f *Fetcher) attemptDirect(ctx context.Context, rawURL string) *Result {
+	return f.doHTTP(ctx, &http.Client{Timeout: f.timeout()}, rawURL, TierDirect)
 }
 
-func (f *Fetcher) attemptProxy(rawURL string) *Result {
+func (f *Fetcher) attemptProxy(ctx context.Context, rawURL string) *Result {
 	client, err := f.newProxyClient(f.cfg.ProxyURL, f.timeout())
 	if err != nil {
 		// Never wrap the parse error: url.Parse echoes the raw URL, which can
@@ -284,7 +308,7 @@ func (f *Fetcher) attemptProxy(rawURL string) *Result {
 		// from, and nothing else.
 		return &Result{URL: rawURL, Tier: TierProxy, Err: errors.New("invalid proxy URL (check FETCH_PROXY_URL / --proxy)")}
 	}
-	res := f.doHTTP(client, rawURL, TierProxy)
+	res := f.doHTTP(ctx, client, rawURL, TierProxy)
 	// A transport error through the proxy can echo URLs in its text; keep the
 	// wrapped error for errors.Is but print a credential-free message.
 	res.Err = f.redactErr(res.Err)
@@ -294,27 +318,31 @@ func (f *Fetcher) attemptProxy(rawURL string) *Result {
 // doHTTP runs a single HTTP tier with retries on transport errors and 5xx
 // responses. 4xx and 2xx are final for the tier, and so is a challenge page
 // (the tier cannot pass it) and a body over the cap.
-func (f *Fetcher) doHTTP(client *http.Client, rawURL string, tier Tier) *Result {
+func (f *Fetcher) doHTTP(ctx context.Context, client *http.Client, rawURL string, tier Tier) *Result {
 	// A negative MaxRetries still makes one attempt; without the clamp the loop
 	// would never run and Fetch would return a nil Result.
 	retries := max(f.cfg.MaxRetries, 0)
 	var res *Result
 	for attempt := 0; attempt <= retries; attempt++ {
-		res = f.doHTTPOnce(client, rawURL, tier)
+		res = f.doHTTPOnce(ctx, client, rawURL, tier)
 		if res.Err == nil || errors.Is(res.Err, ErrChallenge) || errors.Is(res.Err, ErrTooLarge) || (res.Status > 0 && res.Status < 500) {
 			return res
 		}
 		if attempt < retries {
-			f.sleep(attempt)
+			if err := f.sleep(ctx, attempt); err != nil {
+				res.Err = err
+				res.Body, res.Bytes = nil, 0
+				return res
+			}
 		}
 	}
 	return res
 }
 
-func (f *Fetcher) doHTTPOnce(client *http.Client, rawURL string, tier Tier) *Result {
+func (f *Fetcher) doHTTPOnce(ctx context.Context, client *http.Client, rawURL string, tier Tier) *Result {
 	res := &Result{URL: rawURL, Tier: tier}
 
-	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		res.Err = fmt.Errorf("failed to create request: %w", err)
 		return res

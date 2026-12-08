@@ -2,6 +2,7 @@ package fetch
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -89,18 +90,22 @@ func (f *Fetcher) flareProxyURL() string {
 // rotated proxy IP or browser often succeeds on the next try). The final
 // result is judged by the same status rules as an HTTP response, so a
 // rendered 404 or a body over the cap is an error, never a half-success.
-func (f *Fetcher) attemptFlareSolverrRetry(rawURL string) *Result {
+func (f *Fetcher) attemptFlareSolverrRetry(ctx context.Context, rawURL string) *Result {
 	retries := max(f.cfg.MaxRetries, 0)
 	var res *Result
 	for attempt := 0; attempt <= retries; attempt++ {
-		res = f.attemptFlareSolverr(rawURL)
+		res = f.attemptFlareSolverr(ctx, rawURL)
 		// An over-cap render is final: the same page rendered again is the
 		// same size.
 		if (res.Err == nil && !renderFailed(res.Body)) || errors.Is(res.Err, ErrTooLarge) {
 			break
 		}
 		if attempt < retries {
-			f.sleep(attempt)
+			if err := f.sleep(ctx, attempt); err != nil {
+				res.Err = err
+				res.Body, res.Bytes = nil, 0
+				break
+			}
 		}
 	}
 	if res.Err == nil {
@@ -125,7 +130,7 @@ func renderFailed(body []byte) bool {
 
 // attemptFlareSolverr proxies the request through FlareSolverr, which renders
 // the page in a headless browser and solves Cloudflare/JS challenges.
-func (f *Fetcher) attemptFlareSolverr(rawURL string) *Result {
+func (f *Fetcher) attemptFlareSolverr(ctx context.Context, rawURL string) *Result {
 	res := &Result{URL: rawURL, Tier: TierFlareSolverr}
 
 	endpoint := strings.TrimRight(f.cfg.FlareSolverrURL, "/") + "/v1"
@@ -149,7 +154,7 @@ func (f *Fetcher) attemptFlareSolverr(rawURL string) *Result {
 	}
 
 	client := &http.Client{Timeout: f.timeout() + flareOverhead}
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		// The build error echoes the endpoint URL, which may carry
 		// credentials: never print them.
@@ -160,7 +165,7 @@ func (f *Fetcher) attemptFlareSolverr(rawURL string) *Result {
 
 	resp, err := client.Do(req)
 	if err != nil {
-		res.Err = fmt.Errorf("flaresolverr unreachable: %s", redactCreds(err.Error()))
+		res.Err = f.redactErr(fmt.Errorf("flaresolverr unreachable: %w", err))
 		return res
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -173,7 +178,7 @@ func (f *Fetcher) attemptFlareSolverr(rawURL string) *Result {
 	limit := int64(f.maxBytes())*2 + 1<<20
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		res.Err = fmt.Errorf("flaresolverr read failed: %s", redactCreds(err.Error()))
+		res.Err = f.redactErr(fmt.Errorf("flaresolverr read failed: %w", err))
 		return res
 	}
 	if int64(len(raw)) > limit {
