@@ -83,6 +83,7 @@ func TestRunAXIHomeViewIsTOON(t *testing.T) {
 		{"command": "fetch", "network": "always (fetches the URL)", "model": "never"},
 		{"command": "extract-links", "network": "always (fetches the URL)", "model": "only with --context (LLM link ranking)"},
 		{"command": "extract-relevant", "network": "only when --path is a URL", "model": "always (--context is required)"},
+		{"command": "prompt", "network": "never", "model": "always (a prompt source is required)"},
 		{"command": "setup", "network": "never", "model": "never"},
 	}
 	reachRows, _ := m["reach"].([]any)

@@ -100,6 +100,7 @@ var reachTable = []reach{
 	{"fetch", "always (fetches the URL)", "never"},
 	{"extract-links", "always (fetches the URL)", "only with --context (LLM link ranking)"},
 	{"extract-relevant", "only when --path is a URL", "always (--context is required)"},
+	{"prompt", "never", "always (a prompt source is required)"},
 	{"setup", "never", "never"},
 }
 
@@ -137,6 +138,7 @@ var homeHelp = []string{
 	"Fetch a page: llm-extract fetch <url>",
 	"List a page's links: llm-extract extract-links --url <url>",
 	"Pull what matters from a file or URL: llm-extract extract-relevant --path <path> --context <text>",
+	"Ask a model directly: llm-extract prompt --prompt <text>",
 	"Flags for any command: llm-extract <command> --help",
 }
 
@@ -181,7 +183,7 @@ func printHome(w io.Writer) error {
 		_, err := w.Write(doc.Bytes())
 		return err
 	}
-	keyState := "not set (extract-relevant and extract-links --context need one)"
+	keyState := "not set (prompt, extract-relevant and extract-links --context need one)"
 	if view.APIKeySet {
 		keyState = "set"
 	}

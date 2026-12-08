@@ -66,6 +66,19 @@ func (a args) str(k string) string {
 	return s
 }
 
+// strArr returns the string items of k, ignoring non-strings, so an array
+// argument such as vars reaches the CLI as repeatable flags.
+func (a args) strArr(k string) []string {
+	arr, _ := a[k].([]any)
+	var out []string
+	for _, v := range arr {
+		if s, ok := v.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // num returns the integer value of k and whether it was supplied.
 func (a args) num(k string) (int, bool) {
 	f, ok := a[k].(float64)
@@ -215,6 +228,71 @@ var tools = []tool{
 			// max_chunks passes through unchanged; the CLI rejects a bad value.
 			out = a.flagInt(out, "max_chunks", "--max-chunks")
 			return a.flagInt(out, "timeout", "--timeout"), nil
+		},
+	},
+	{
+		name:        "prompt",
+		description: "Run a prompt through the model API and return the answer, with deterministic checks (--min-length, must_contain, the error-pattern check that no_error_check turns off), retries with exponential backoff, and an optional cache under the user cache directory keyed by model, system and user prompt. vars fills [[var]] placeholders in template; a value starting with @ reads a file, and strip trims it. files or glob runs the template once per file with CONTENT, FILENAME, FILEPATH, EXTENSION, DIRNAME, INDEX and TOTAL provided, writing each answer to output_dir under output_pattern; parallel bounds the concurrency, skip_existing skips files whose output exists, and the result is one list per file: path, status, output path and error. A check still failed after the last retry is an error, never a silent pass.",
+		schema: schema(nil, map[string]any{
+			"prompt":         prop("string", "Direct prompt text"),
+			"file":           prop("string", "Read the prompt from this file"),
+			"template":       prop("string", "Template file with [[var]] placeholders"),
+			"vars":           prop("array", "Template variables, each key=value or key=@file; strip trims the file values"),
+			"strip":          prop("boolean", "Trim whitespace from @file variable values"),
+			"instruction":    prop("string", "System prompt for the model"),
+			"output":         prop("string", "Save the answer to this file path"),
+			"timeout":        prop("integer", "Timeout per model attempt in seconds"),
+			"retries":        prop("integer", "Retries after a failed attempt or failed check"),
+			"retry_delay":    prop("integer", "Initial delay between attempts in seconds, doubling each attempt"),
+			"min_length":     prop("integer", "Minimum trimmed answer length in bytes"),
+			"must_contain":   prop("array", "Text the answer must contain"),
+			"no_error_check": prop("boolean", "Skip the error-pattern check of the answer"),
+			"cache":          prop("boolean", "Cache the answer under the user cache directory"),
+			"cache_ttl":      prop("integer", "Cache entry lifetime in seconds"),
+			"refresh":        prop("boolean", "Bypass the cache and overwrite the entry"),
+			"files":          prop("array", "Files to run the template on, comma-separated or wildcards"),
+			"glob":           prop("string", "Glob pattern of files to run the template on"),
+			"output_dir":     prop("string", "Directory each batch answer is written to (required with files or glob)"),
+			"output_pattern": prop("string", "Batch output file name, e.g. {{name}}-out.md"),
+			"parallel":       prop("integer", "Concurrent files in a batch run"),
+			"skip_existing":  prop("boolean", "Skip batch files whose output file already exists"),
+		}),
+		build: func(a args) ([]string, error) {
+			if a.str("prompt") == "" && a.str("file") == "" && a.str("template") == "" && len(a.strArr("files")) == 0 && a.str("glob") == "" {
+				return nil, fmt.Errorf("missing required argument(s): one of prompt, file, template, files, glob")
+			}
+			out := []string{"prompt"}
+			out = a.flagStr(out, "prompt", "--prompt")
+			out = a.flagStr(out, "file", "--file")
+			out = a.flagStr(out, "template", "--template")
+			for _, v := range a.strArr("vars") {
+				out = append(out, "--var", v)
+			}
+			out = a.flagBool(out, "strip", "--strip")
+			out = a.flagStr(out, "instruction", "--instruction")
+			out = a.flagStr(out, "output", "--output")
+			out = a.flagInt(out, "timeout", "--timeout")
+			out = a.flagInt(out, "retries", "--retries")
+			out = a.flagInt(out, "retry_delay", "--retry-delay")
+			out = a.flagInt(out, "min_length", "--min-length")
+			for _, v := range a.strArr("must_contain") {
+				out = append(out, "--must-contain", v)
+			}
+			out = a.flagBool(out, "no_error_check", "--no-error-check")
+			out = a.flagBool(out, "cache", "--cache")
+			out = a.flagInt(out, "cache_ttl", "--cache-ttl")
+			out = a.flagBool(out, "refresh", "--refresh")
+			for _, f := range a.strArr("files") {
+				out = append(out, "--files", f)
+			}
+			out = a.flagStr(out, "glob", "--glob")
+			out = a.flagStr(out, "output_dir", "--output-dir")
+			out = a.flagStr(out, "output_pattern", "--output-pattern")
+			out = a.flagInt(out, "parallel", "--parallel")
+			out = a.flagBool(out, "skip_existing", "--skip-existing")
+			// The CLI owns every combination rule; the server passes the
+			// arguments through and reports the CLI's error verbatim.
+			return out, nil
 		},
 	},
 }

@@ -93,6 +93,23 @@ func TestBuildMapsArguments(t *testing.T) {
 			[]string{"extract-relevant", "--path", "./f.md", "--context", "x", "--max-chunks", "16"}},
 		{"fetch", `{"url":"http://x","max_bytes":33554432}`,
 			[]string{"fetch", "--max-bytes", "33554432", "--", "http://x"}},
+		// The prompt tool carries the checks, the retries and the cache: an
+		// argument that stops reaching the CLI would silently drop a check
+		// the caller asked for.
+		{"prompt", `{"prompt":"hi","instruction":"sys","timeout":30,"retries":2,"retry_delay":0}`,
+			[]string{"prompt", "--prompt", "hi", "--instruction", "sys", "--timeout", "30", "--retries", "2", "--retry-delay", "0"}},
+		{"prompt", `{"prompt":"hi","min_length":10,"must_contain":["a","b"],"no_error_check":true}`,
+			[]string{"prompt", "--prompt", "hi", "--min-length", "10", "--must-contain", "a", "--must-contain", "b", "--no-error-check"}},
+		{"prompt", `{"template":"t.md","vars":["lang=Go","note=@f.txt"],"strip":true}`,
+			[]string{"prompt", "--template", "t.md", "--var", "lang=Go", "--var", "note=@f.txt", "--strip"}},
+		{"prompt", `{"prompt":"hi","cache":true,"cache_ttl":60,"refresh":true}`,
+			[]string{"prompt", "--prompt", "hi", "--cache", "--cache-ttl", "60", "--refresh"}},
+		{"prompt", `{"template":"t.md","files":["a.md","b.md"],"glob":"*.txt","output_dir":"out","output_pattern":"{{name}}-out.md","parallel":4,"skip_existing":true}`,
+			[]string{"prompt", "--template", "t.md", "--files", "a.md", "--files", "b.md", "--glob", "*.txt", "--output-dir", "out", "--output-pattern", "{{name}}-out.md", "--parallel", "4", "--skip-existing"}},
+		{"prompt", `{"prompt":"hi","output":"answer.md"}`,
+			[]string{"prompt", "--prompt", "hi", "--output", "answer.md"}},
+		{"prompt", `{"file":"q.txt"}`,
+			[]string{"prompt", "--file", "q.txt"}},
 	}
 	for _, c := range cases {
 		var a args
@@ -325,7 +342,7 @@ func TestFindBinary(t *testing.T) {
 }
 
 func TestNewRegistersEveryTool(t *testing.T) {
-	if New("x", "v") == nil || len(ToolNames()) != 3 {
+	if New("x", "v") == nil || len(ToolNames()) != 4 {
 		t.Error("server or tools missing")
 	}
 }
@@ -508,6 +525,7 @@ func TestHelpFlagsHaveMCPArguments(t *testing.T) {
 			"fetch":            "fetch",
 			"extract-links":    "extract_links",
 			"extract-relevant": "extract_relevant",
+			"prompt":           "prompt",
 		}[ref.command]
 		if ref.flag == "--help" {
 			continue
@@ -558,6 +576,7 @@ func collectHelpFlags(t *testing.T) []rawHelpFlag {
 		{file: "fetch.go", command: "fetch"},
 		{file: "extract_links.go", command: "extract-links"},
 		{file: "extract_relevant.go", command: "extract-relevant"},
+		{file: "prompt.go", command: "prompt"},
 	}
 	var refs []rawHelpFlag
 	for _, source := range sources {
@@ -630,6 +649,8 @@ func isHelpFunction(file string, decl *ast.FuncDecl) bool {
 		return decl.Recv == nil && decl.Name.Name == "extractLinksHelp"
 	case "extract_relevant.go":
 		return decl.Recv == nil && decl.Name.Name == "extractRelevantHelp"
+	case "prompt.go":
+		return decl.Recv == nil && (decl.Name.Name == "promptHelp" || decl.Name.Name == "promptBatchHelp")
 	default:
 		return false
 	}
@@ -718,6 +739,8 @@ func builtToolFlags(t *testing.T) map[string]map[string]bool {
 				a[name] = float64(1)
 			case "boolean":
 				a[name] = true
+			case "array":
+				a[name] = []any{"x"}
 			default:
 				t.Fatalf("%s property %s has unsupported type %v", tl.name, name, property["type"])
 			}
@@ -778,6 +801,38 @@ func TestFetchToolPassesRoutingThrough(t *testing.T) {
 	for _, want := range []string{"`via` to `--via`", "`no_fallback` to `--no-fallback`", "`flaresolverr_proxy` to `--flaresolverr-proxy`"} {
 		if !strings.Contains(s[i:], want) {
 			t.Errorf("docs/output.md's MCP paragraph does not record that the fetch tool passes %s", want)
+		}
+	}
+}
+
+// Defends the prompt tool's schema: the checks and the batch flags a result's
+// help[] and the CLI's --help name must be offered, or an MCP caller is told
+// to pass an argument it has no way to pass.
+func TestPromptToolOffersChecksCacheAndBatch(t *testing.T) {
+	for _, tl := range tools {
+		if tl.name != "prompt" {
+			continue
+		}
+		props, _ := tl.schema["properties"].(map[string]any)
+		for _, want := range []string{"prompt", "file", "template", "vars", "strip", "instruction", "output", "timeout", "retries", "retry_delay", "min_length", "must_contain", "no_error_check", "cache", "cache_ttl", "refresh", "files", "glob", "output_dir", "output_pattern", "parallel", "skip_existing"} {
+			if _, ok := props[want]; !ok {
+				t.Errorf("the prompt tool does not offer %s", want)
+			}
+		}
+		return
+	}
+	t.Fatal("no prompt tool")
+}
+
+// Defends the one-of rule: a prompt call with no source is an error naming
+// the sources, the same error the CLI prints.
+func TestPromptToolWithoutASourceIsAnError(t *testing.T) {
+	for _, tl := range tools {
+		if tl.name != "prompt" {
+			continue
+		}
+		if _, err := tl.build(args{}); err == nil || !strings.Contains(err.Error(), "one of prompt, file, template, files, glob") {
+			t.Fatalf("a prompt call with no source is not an error naming the sources: %v", err)
 		}
 	}
 }

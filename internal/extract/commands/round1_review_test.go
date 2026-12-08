@@ -10,7 +10,7 @@ import (
 // extract-relevant already did. fetch and setup had none, so an agent reading
 // their help had to assemble an invocation from the flag list alone.
 func TestHelpHasExamples(t *testing.T) {
-	for _, name := range []string{"fetch", "setup", "extract-links", "extract-relevant"} {
+	for _, name := range []string{"fetch", "setup", "extract-links", "extract-relevant", "prompt"} {
 		t.Run(name, func(t *testing.T) {
 			code, stdout, _ := runCLI(t, name, "--help")
 			if code != 0 {
