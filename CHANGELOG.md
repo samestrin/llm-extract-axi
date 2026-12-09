@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - `extract-relevant --path <url>` and `extract-links --url` now read a page through the same fetch ladder as `fetch`: when `FETCH_PROXY_URL` or `FETCH_FLARESOLVERR_URL` is set, a page that fails on direct HTTP escalates through the rotating proxy or a FlareSolverr challenge render exactly as `fetch` does, and with neither set the read stays a direct GET. Both commands still require HTTP 200 at their boundary — a 204 or any other status is an error, never an empty or partial page — and still send the honest `llm-extract/1.0 (extract-relevant)` / `llm-extract/1.0 (extract-links)` user agent unless `FETCH_USER_AGENT` overrides it. `--timeout` is now the ladder's per-attempt timeout, the ladder's default retries apply to transport failures and 5xx, a body over `FETCH_MAX_BYTES` fails with the ladder's size-cap error, and a cancelled run stops every tier.
+- `extract-relevant --path <url>` words a failed page read exactly as `extract-links --url` does: the fetch ladder's error, no longer prefixed with `failed to fetch URL: `. The same failing URL now gives byte-identical `error` text from both commands; the `--json` and `--min` payloads keep their keys.
 
 ### Fixed
 
