@@ -2,6 +2,7 @@ package commands
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -44,11 +45,10 @@ func TestExtractCommandsViaValidationPrecedesFetchAndModel(t *testing.T) {
 		via     string
 		want    string
 		notWant string
-		missing string
 	}{
 		{name: "unknown", via: "bogus", want: `invalid argument "bogus" for "--via" flag: use auto, direct, proxy, or flaresolverr`},
-		{name: "proxy", via: "proxy", want: `invalid argument "proxy" for "--via" flag: --via proxy requires a proxy URL: set FETCH_PROXY_URL`, notWant: "pass --proxy", missing: "FETCH_PROXY_URL"},
-		{name: "flaresolverr", via: "flaresolverr", want: `invalid argument "flaresolverr" for "--via" flag: --via flaresolverr requires a FlareSolverr URL: set FETCH_FLARESOLVERR_URL`, notWant: "pass --flaresolverr", missing: "FETCH_FLARESOLVERR_URL"},
+		{name: "proxy", via: "proxy", want: `invalid argument "proxy" for "--via" flag: --via proxy requires a proxy URL: set FETCH_PROXY_URL`, notWant: "pass --proxy"},
+		{name: "flaresolverr", via: "flaresolverr", want: `invalid argument "flaresolverr" for "--via" flag: --via flaresolverr requires a FlareSolverr URL: set FETCH_FLARESOLVERR_URL`, notWant: "pass --flaresolverr"},
 	}
 	for _, command := range []string{"extract-relevant", "extract-links"} {
 		for _, tc := range cases {
@@ -64,11 +64,17 @@ func TestExtractCommandsViaValidationPrecedesFetchAndModel(t *testing.T) {
 				if code != 2 {
 					t.Fatalf("exit code = %d, want 2; stdout=%q stderr=%q", code, out, errOut)
 				}
-				if !strings.Contains(out+errOut, tc.want) {
-					t.Errorf("error = %q, want it to contain %q", out+errOut, tc.want)
+				var payload struct {
+					Message string `json:"message"`
 				}
-				if tc.notWant != "" && strings.Contains(out+errOut, tc.notWant) {
-					t.Errorf("env-only command names an unavailable flag %q: %q", tc.notWant, out+errOut)
+				if err := json.Unmarshal([]byte(out), &payload); err != nil {
+					t.Fatalf("error output is not JSON: %v; %q", err, out)
+				}
+				if payload.Message != tc.want {
+					t.Errorf("error = %q, want %q", payload.Message, tc.want)
+				}
+				if tc.notWant != "" && strings.Contains(payload.Message, tc.notWant) {
+					t.Errorf("env-only command names an unavailable flag %q: %q", tc.notWant, payload.Message)
 				}
 				if pageHits.Load() != 0 || modelHits.Load() != 0 {
 					t.Errorf("page hits = %d, model hits = %d; both must be zero", pageHits.Load(), modelHits.Load())

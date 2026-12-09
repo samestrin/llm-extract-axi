@@ -21,13 +21,15 @@ import (
 )
 
 var (
-	extractLinksURL      string
-	extractLinksContext  string
-	extractLinksTimeout  int
-	extractLinksMaxLinks int
-	extractLinksJSON     bool
-	extractLinksMinimal  bool
-	extractLinksFields   string
+	extractLinksURL        string
+	extractLinksContext    string
+	extractLinksTimeout    int
+	extractLinksMaxLinks   int
+	extractLinksJSON       bool
+	extractLinksMinimal    bool
+	extractLinksFields     string
+	extractLinksVia        string
+	extractLinksNoFallback bool
 )
 
 // linkFields are the fields a link row can carry, in print order.
@@ -208,6 +210,8 @@ Examples:
 	cmd.Flags().BoolVar(&extractLinksJSON, "json", false, "Output as JSON")
 	cmd.Flags().BoolVar(&extractLinksMinimal, "min", false, "Output in minimal/token-optimized format")
 	cmd.Flags().StringVar(&extractLinksFields, "fields", "", "Comma-separated link fields to print: href,text,score,section,context (default href,text,score,section)")
+	cmd.Flags().StringVar(&extractLinksVia, "via", fetch.ViaAuto, "Routing: auto, direct, proxy, or flaresolverr")
+	cmd.Flags().BoolVar(&extractLinksNoFallback, "no-fallback", false, "Direct fetch only (alias for --via direct)")
 
 	_ = cmd.MarkFlagRequired("url")
 
@@ -236,6 +240,10 @@ func runExtractLinks(cmd *cobra.Command, args []string) error {
 	if cmd.Flags().Changed("max-links") && extractLinksContext == "" {
 		return output.UsageError(errors.New("--max-links requires --context"))
 	}
+	resolvedVia, err := resolveFetchVia(extractLinksVia, extractLinksNoFallback, fetch.LoadConfig(), false)
+	if err != nil {
+		return err
+	}
 
 	result := ExtractLinksResult{
 		URL: extractLinksURL,
@@ -247,7 +255,7 @@ func runExtractLinks(cmd *cobra.Command, args []string) error {
 	// Rebuilding it with errors.New(result.Error) dropped the marker and
 	// exited 1, telling an agent a retry might fix a broken key configuration.
 	var cause error
-	links, err := fetchAndExtractLinks(cmd.Context(), extractLinksURL, extractLinksTimeout)
+	links, err := fetchAndExtractLinks(cmd.Context(), extractLinksURL, extractLinksTimeout, resolvedVia)
 	if err != nil {
 		cause = err
 		result.Error = err.Error()
@@ -383,8 +391,8 @@ func failedRankingTruncation(found, maxLinks int) string {
 
 // fetchAndExtractLinks fetches a URL and extracts all links with ranking. The
 // request runs under ctx, so a cancelled run stops every fetch tier.
-func fetchAndExtractLinks(ctx context.Context, targetURL string, timeout int) ([]LinkInfo, error) {
-	res, err := fetchCommandPage(ctx, targetURL, timeout, "llm-extract/1.0 (extract-links)")
+func fetchAndExtractLinks(ctx context.Context, targetURL string, timeout int, via string) ([]LinkInfo, error) {
+	res, err := fetchCommandPage(ctx, targetURL, timeout, "llm-extract/1.0 (extract-links)", via)
 	if err != nil {
 		return nil, err
 	}
