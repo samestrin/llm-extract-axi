@@ -191,8 +191,8 @@ The model client is configured entirely through environment variables:
 | `FETCH_TIMEOUT` | `30` | Per-attempt timeout in seconds for `fetch` |
 | `FETCH_MAX_RETRIES` | `2` | Retries on connection errors and 5xx for `fetch` |
 | `FETCH_USER_AGENT` | unset | Override the request User-Agent for `fetch` |
-| `FETCH_PROXY_URL` | unset | Rotating proxy gateway for `fetch` (IP-level blocks); e.g. `http://user:pass@host:port` |
-| `FETCH_FLARESOLVERR_URL` | unset | FlareSolverr endpoint for `fetch` (Cloudflare/JS challenge pages); e.g. `http://localhost:8191` |
+| `FETCH_PROXY_URL` | unset | Rotating proxy gateway for `fetch` and for the URL reads of `extract-links` and `extract-relevant` (IP-level blocks); e.g. `http://user:pass@host:port` |
+| `FETCH_FLARESOLVERR_URL` | unset | FlareSolverr endpoint for `fetch` and for the URL reads of `extract-links` and `extract-relevant` (Cloudflare/JS challenge pages); e.g. `http://localhost:8191` |
 | `FETCH_FLARESOLVERR_PROXY_URL` | unset | Proxy for the FlareSolverr render only |
 | `FETCH_FLARESOLVERR_NO_PROXY` | unset | Keep the FlareSolverr render direct (1/true/yes/on) |
 
@@ -238,8 +238,8 @@ This is the one tool in the family that may go to the network or spend money on 
 | Command | Network | Model |
 | --- | --- | --- |
 | `fetch` | Always — fetches the URL | Never |
-| `extract-links` | Always — fetches the URL | Only with `--context` (LLM link ranking) |
-| `extract-relevant` | Only when `--path` is a URL | Always — `--context` is required |
+| `extract-links` | Always — fetches the URL, through the fetch ladder when a proxy or FlareSolverr is configured | Only with `--context` (LLM link ranking) |
+| `extract-relevant` | Only when `--path` is a URL — through the fetch ladder when a proxy or FlareSolverr is configured | Always — `--context` is required |
 | `setup` | Never | Never |
 
 See [VISION.md](VISION.md) for what the tool is for and what it is not.
@@ -247,6 +247,7 @@ See [VISION.md](VISION.md) for what the tool is for and what it is not.
 ## Limits
 
 - `fetch` uses the fallback ladder only when a tier is configured (`--via`, `FETCH_PROXY_URL`, `FETCH_FLARESOLVERR_URL`): with neither set there is no proxy or browser tier, so a page behind a JavaScript or Cloudflare challenge fails with the reason instead of returning the challenge page.
+- `extract-relevant --path <url>` and `extract-links --url` read through the same fetch ladder as `fetch`: when a tier is configured (`FETCH_PROXY_URL` or `FETCH_FLARESOLVERR_URL`), the configured proxy or FlareSolverr endpoint receives the page URL for these two commands too — including any token in its query string — and an IP-level block or a challenge page is retried or rendered there; with neither set the read is a plain direct GET.
 - `--format` takes `raw` (the default, the body as received) or `markdown` (the main content of an HTML page as Markdown, no model); `text` is rejected (exit 2). `--format markdown` needs an HTML page with main content: a page that is not HTML, or one with no main content (such as a login wall or a page built by JavaScript), exits 1 with the reason instead of printing an empty body.
 - A response body larger than the size cap (`FETCH_MAX_BYTES`, default 16 MiB) is an error, not a truncated page.
 - The model reads a bounded input: `extract-relevant` reads each input in chunks that each fit one 30,000-byte prompt with its context header, and `--max-chunks` (default 8) bounds how many chunks of each input are sent — one model call per chunk, counted in `model_calls`. Content past the bound is not read; the result carries a `truncated` note and a `help[]` step naming a raised `--max-chunks`. `extract-links --context` sends the model only the first `--max-links` links (default 100) in a prompt cut at 25,000 bytes, also with a `truncated` note and a `help[]` step naming a raised `--max-links`. These are input limits on what the model reads, not output truncation; the model commands have no `--full`.
