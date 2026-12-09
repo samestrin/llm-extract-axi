@@ -325,6 +325,11 @@ func (f *Fetcher) doHTTP(ctx context.Context, client *http.Client, rawURL string
 	var res *Result
 	for attempt := 0; attempt <= retries; attempt++ {
 		res = f.doHTTPOnce(ctx, client, rawURL, tier)
+		if err := ctx.Err(); err != nil {
+			res.Err = fmt.Errorf("%s tier: %w", res.Tier, err)
+			res.Body, res.Bytes = nil, 0
+			return res
+		}
 		if res.Err == nil || errors.Is(res.Err, ErrChallenge) || errors.Is(res.Err, ErrTooLarge) || (res.Status > 0 && res.Status < 500) {
 			return res
 		}
