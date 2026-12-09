@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- A cancelled URL read now names the active fetch tier (`direct`, `proxy` or `flaresolverr`) when cancellation replaces its result or interrupts a retry sleep, while preserving `errors.Is` matching for the context error. An in-flight FlareSolverr transport failure keeps its existing single tier name.
 - `extract-links --context --axi` no longer suggests raising `--max-links` when only the 25,000-byte prompt cap cut the ranking input; the step remains when the count bound cut, including when both bounds cut.
 - `extract-relevant --schema` on a chunked input no longer fails a correct extraction just because the chunks' overlap made two chunks give the same array item: for a top-level property whose own schema sets `uniqueItems`, the merge drops an item equal to one an earlier chunk gave and reports each property and its dropped count in `message`; a repeat within one chunk's own answer is kept, and a property without `uniqueItems` keeps every item, as before. A merge that still fails the schema after the drops names them in the `invalid_output` error.
 - `extract-relevant --schema` refuses a schema whose `$schema` is a bare `"#"` (exit 2), instead of reading it as no `$schema`. Only the draft 2020-12 URI ending in `#` is still accepted as that URI.

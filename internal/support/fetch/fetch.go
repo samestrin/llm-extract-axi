@@ -252,7 +252,7 @@ func (f *Fetcher) FetchContext(ctx context.Context, rawURL, via string) *Result 
 	// ViaAuto (and any unspecified value): the full ladder.
 	res := f.attemptDirect(ctx, rawURL)
 	if err := ctx.Err(); err != nil {
-		res.Err = err
+		res.Err = fmt.Errorf("%s tier: %w", res.Tier, err)
 		res.Body, res.Bytes = nil, 0
 		return res
 	}
@@ -271,7 +271,7 @@ func (f *Fetcher) FetchContext(ctx context.Context, rawURL, via string) *Result 
 		if f.cfg.ProxyURL != "" {
 			pres := f.attemptProxy(ctx, rawURL)
 			if err := ctx.Err(); err != nil {
-				pres.Err = err
+				pres.Err = fmt.Errorf("%s tier: %w", pres.Tier, err)
 				pres.Body, pres.Bytes = nil, 0
 				return pres
 			}
@@ -325,12 +325,17 @@ func (f *Fetcher) doHTTP(ctx context.Context, client *http.Client, rawURL string
 	var res *Result
 	for attempt := 0; attempt <= retries; attempt++ {
 		res = f.doHTTPOnce(ctx, client, rawURL, tier)
+		if err := ctx.Err(); err != nil {
+			res.Err = fmt.Errorf("%s tier: %w", res.Tier, err)
+			res.Body, res.Bytes = nil, 0
+			return res
+		}
 		if res.Err == nil || errors.Is(res.Err, ErrChallenge) || errors.Is(res.Err, ErrTooLarge) || (res.Status > 0 && res.Status < 500) {
 			return res
 		}
 		if attempt < retries {
 			if err := f.sleep(ctx, attempt); err != nil {
-				res.Err = err
+				res.Err = fmt.Errorf("%s tier: %w", res.Tier, err)
 				res.Body, res.Bytes = nil, 0
 				return res
 			}

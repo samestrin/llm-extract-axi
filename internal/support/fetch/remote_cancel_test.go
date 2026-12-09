@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -39,10 +40,100 @@ func TestFetchContextCancelStopsTier(t *testing.T) {
 			cancel()
 			res := awaitCancelResult(t, resultC)
 			assertCancelledResult(t, res, tier)
+			if tier == TierFlareSolverr && strings.Count(res.Err.Error(), string(TierFlareSolverr)) != 1 {
+				t.Errorf("in-flight FlareSolverr cancellation names the tier more than once: %v", res.Err)
+			}
 			if got := hits.Load(); got != 1 {
 				t.Errorf("cancelled %s request was retried: %d hits", tier, got)
 			}
 		})
+	}
+}
+
+// Defends forced HTTP tiers with retries disabled: their only attempt returns
+// through doHTTP, bypassing the auto-ladder cancellation wrappers.
+func TestFetchContextCancelForcedHTTPWithoutRetryNamesTier(t *testing.T) {
+	for _, tier := range []Tier{TierDirect, TierProxy} {
+		t.Run(string(tier), func(t *testing.T) {
+			srv, started, hits := slowCancelServer(t)
+			cfg := &Config{Timeout: 30, MaxRetries: 0}
+			rawURL := srv.URL
+			if tier == TierProxy {
+				cfg.ProxyURL = srv.URL
+				rawURL = "http://target.invalid/"
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			resultC := make(chan *Result, 1)
+			go func() { resultC <- New(cfg).FetchContext(ctx, rawURL, string(tier)) }()
+			awaitCancelSignal(t, started)
+			cancel()
+			res := awaitCancelResult(t, resultC)
+			assertCancelledResult(t, res, tier)
+			assertCancelErrorNamesTier(t, res, tier)
+			if got := hits.Load(); got != 1 {
+				t.Errorf("cancelled %s request was retried: %d hits", tier, got)
+			}
+		})
+	}
+}
+
+// Defends the final retry of a forced HTTP tier: cancellation must still name
+// the tier when no retry sleep or auto-ladder boundary follows the attempt.
+func TestFetchContextCancelForcedHTTPLastAttemptNamesTier(t *testing.T) {
+	for _, tier := range []Tier{TierDirect, TierProxy} {
+		t.Run(string(tier), func(t *testing.T) {
+			started := make(chan struct{})
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if hits.Add(1) == 1 {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				close(started)
+				<-r.Context().Done()
+			}))
+			t.Cleanup(srv.Close)
+			cfg := &Config{Timeout: 30, MaxRetries: 1}
+			rawURL := srv.URL
+			if tier == TierProxy {
+				cfg.ProxyURL = srv.URL
+				rawURL = "http://target.invalid/"
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			resultC := make(chan *Result, 1)
+			go func() { resultC <- New(cfg).FetchContext(ctx, rawURL, string(tier)) }()
+			awaitCancelSignal(t, started)
+			cancel()
+			res := awaitCancelResult(t, resultC)
+			assertCancelledResult(t, res, tier)
+			assertCancelErrorNamesTier(t, res, tier)
+			if got := hits.Load(); got != 2 {
+				t.Errorf("cancelled final %s attempt hit count = %d, want 2", tier, got)
+			}
+		})
+	}
+}
+
+// Defends the in-flight FlareSolverr error wording: its existing tier name is
+// not duplicated by the retry-loop cancellation handling.
+func TestFetchContextCancelFlareSolverrInFlightNamesTierOnce(t *testing.T) {
+	flare, started, _ := slowCancelServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	resultC := make(chan *Result, 1)
+	go func() {
+		resultC <- New(&Config{Timeout: 30, FlareSolverrURL: flare.URL}).FetchContext(ctx, "http://target.invalid/", ViaFlareSolverr)
+	}()
+	awaitCancelSignal(t, started)
+	cancel()
+	res := awaitCancelResult(t, resultC)
+	assertCancelledResult(t, res, TierFlareSolverr)
+	if !strings.HasPrefix(res.Err.Error(), "flaresolverr unreachable: ") {
+		t.Errorf("error = %q, want the existing FlareSolverr transport prefix", res.Err)
+	}
+	if got := strings.Count(res.Err.Error(), string(TierFlareSolverr)); got != 1 {
+		t.Errorf("error names FlareSolverr %d times, want once: %v", got, res.Err)
 	}
 }
 
@@ -71,6 +162,7 @@ func TestFetchContextCancelDoesNotEscalate(t *testing.T) {
 	cancel()
 	res := awaitCancelResult(t, resultC)
 	assertCancelledResult(t, res, TierDirect)
+	assertCancelErrorNamesTier(t, res, TierDirect)
 	if got := proxyHits.Load(); got != 0 {
 		t.Errorf("cancelled direct request escalated to proxy: %d hits", got)
 	}
@@ -102,6 +194,7 @@ func TestFetchContextCancelAtProxyDoesNotEscalate(t *testing.T) {
 	cancel()
 	res := awaitCancelResult(t, resultC)
 	assertCancelledResult(t, res, TierProxy)
+	assertCancelErrorNamesTier(t, res, TierProxy)
 	if got := flareHits.Load(); got != 0 {
 		t.Errorf("cancelled proxy request escalated to FlareSolverr: %d hits", got)
 	}
@@ -130,6 +223,7 @@ func TestFetchContextCancelInterruptsRetrySleep(t *testing.T) {
 	cancel()
 	res := awaitCancelResultWithin(t, resultC, 400*time.Millisecond)
 	assertCancelledResult(t, res, TierDirect)
+	assertCancelErrorNamesTier(t, res, TierDirect)
 	if got := hits.Load(); got != 1 {
 		t.Errorf("request retried after cancelled backoff: %d hits", got)
 	}
@@ -161,6 +255,7 @@ func TestFetchContextCancelInterruptsFlareSolverrRetrySleep(t *testing.T) {
 	cancel()
 	res := awaitCancelResult(t, resultC)
 	assertCancelledResult(t, res, TierFlareSolverr)
+	assertCancelErrorNamesTier(t, res, TierFlareSolverr)
 	if !errors.Is(res.Err, sleepErr) {
 		t.Errorf("backoff error was discarded: %v", res.Err)
 	}
@@ -183,6 +278,13 @@ func TestFetchContextPreCancelledDoesNotSendRequest(t *testing.T) {
 	assertCancelledResult(t, res, TierDirect)
 	if got := hits.Load(); got != 0 {
 		t.Errorf("pre-cancelled context sent %d requests", got)
+	}
+}
+
+func assertCancelErrorNamesTier(t *testing.T, res *Result, tier Tier) {
+	t.Helper()
+	if prefix := string(tier) + " tier: "; !strings.HasPrefix(res.Err.Error(), prefix) {
+		t.Errorf("error = %q, want prefix %q", res.Err, prefix)
 	}
 }
 

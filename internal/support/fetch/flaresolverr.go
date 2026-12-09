@@ -102,7 +102,7 @@ func (f *Fetcher) attemptFlareSolverrRetry(ctx context.Context, rawURL string) *
 		}
 		if attempt < retries {
 			if err := f.sleep(ctx, attempt); err != nil {
-				res.Err = err
+				res.Err = fmt.Errorf("%s tier: %w", res.Tier, err)
 				res.Body, res.Bytes = nil, 0
 				break
 			}
