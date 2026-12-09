@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -448,7 +449,16 @@ const limitsExceptionPreamble = "Two stated exceptions, named by principle as in
 var limitsMappedClauses = map[string]string{
 	"Principle 3, exception (2) there: the model commands bound their model input and say so in a truncated note — extract-relevant (each input read in chunks that each fit one 30,000-byte prompt; --max-chunks, default 8, bounds the chunks sent, one model call each, counted in model_calls) and extract-links --context (the first --max-links links, default 100, in a prompt cut at 25,000 bytes). It is an input limit on what the model reads, not output truncation, and the model commands have no --full; fetch's own output cut has a bytes size hint and --full.": "- The model reads a bounded input: `extract-relevant` reads each input in chunks that each fit one 30,000-byte prompt with its context header, and `--max-chunks` (default 8) bounds how many chunks of each input are sent — one model call per chunk, counted in `model_calls`. Content past the bound is not read; the result carries a `truncated` note and a `help[]` step naming a raised `--max-chunks`. `extract-links --context` sends the model only the first `--max-links` links (default 100) in a prompt cut at 25,000 bytes, also with a `truncated` note and a `help[]` step naming a raised `--max-links`. These are input limits on what the model reads, not output truncation; the model commands have no `--full`.",
 	"Principle 7: no session-end hook; the tool keeps no session state.": "- `setup` registers Claude Code, Codex and OpenCode; there is no session-end hook, because the tool keeps no session state.",
+	limitsFetchLadderClause: limitsFetchLadderLine,
 }
+
+// limitsFetchLadderClause is the catalog entry's fetch-ladder disclosure and
+// limitsFetchLadderLine the exact README ## Limits line mapped to it (epic 30
+// T3). The constants keep TestReadmeLimitsFetchLadderClaimMatchesTheCode
+// pinned to the same text the map pins.
+const limitsFetchLadderClause = "Also disclosed with the fetch ladder: extract-relevant --path <url> and extract-links --url read through the same ladder as fetch, so when FETCH_PROXY_URL or FETCH_FLARESOLVERR_URL is set the configured proxy or FlareSolverr endpoint receives the page URL for these two commands too — including any token in its query string — and with neither set the read is a plain direct GET."
+
+const limitsFetchLadderLine = "- `extract-relevant --path <url>` and `extract-links --url` read through the same fetch ladder as `fetch`: when a tier is configured (`FETCH_PROXY_URL` or `FETCH_FLARESOLVERR_URL`), the configured proxy or FlareSolverr endpoint receives the page URL for these two commands too — including any token in its query string — and an IP-level block or a challenge page is retried or rendered there; with neither set the read is a plain direct GET."
 
 // limitsUnmappedClauses names the catalog exception clauses deliberately not
 // mapped to a README Limits line: they are setup implementation facts (the
@@ -511,4 +521,119 @@ func TestReadmeLimitsMatchCatalogException(t *testing.T) {
 	if glue := strings.Trim(rest, " ,"); glue != "" && glue != "and" {
 		t.Errorf("%s's exception field carries text no mapped or unmapped clause covers: %q", catalogEntryPath, strings.TrimSpace(rest))
 	}
+}
+
+// TestReadmeLimitsFetchLadderClaimMatchesTheCode defends the README Limits
+// bullet about the fetch ladder (epic 30 T3) against drift in either direction.
+// The bullet must still be there — revert the sentence and this fails, on top
+// of TestReadmeLimitsMatchCatalogException failing on the clause pair — and the
+// behaviour it states must be true of the code: with FETCH_PROXY_URL set a
+// direct 403 is retried through the proxy for both URL commands and the proxy
+// receives the page URL itself; with FETCH_FLARESOLVERR_URL set the challenge
+// page reaches the renderer for both commands and the render payload carries
+// the page URL; with neither configured nothing is escalated and the 403 is
+// the error. Removing the ladder routing from either command fails the probes
+// below, not just the sentence. Everything runs against local httptest fakes;
+// there is no network.
+func TestReadmeLimitsFetchLadderClaimMatchesTheCode(t *testing.T) {
+	if !strings.Contains(readmeSection(t, "Limits"), limitsFetchLadderLine) {
+		t.Fatalf("README ## Limits no longer carries the fetch-ladder sentence this guard defends: %q", limitsFetchLadderLine)
+	}
+
+	t.Run("proxy-receives-the-page-url", func(t *testing.T) {
+		t.Setenv("FETCH_FLARESOLVERR_URL", "")
+		t.Setenv("FETCH_MAX_RETRIES", "0")
+		direct := remotePageServer(t, http.StatusForbidden, "blocked")
+		var gotURL atomic.Value
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotURL.Store(r.URL.String())
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = fmt.Fprint(w, remoteTestPage)
+		}))
+		t.Cleanup(proxy.Close)
+		t.Setenv("FETCH_PROXY_URL", proxy.URL)
+
+		out, err := runLinksFields(t, "--url", direct.URL, "--json")
+		if err != nil {
+			t.Fatalf("extract-links --url failed on the proxy's 200: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "/docs") {
+			t.Errorf("extract-links did not read the proxied page: %q", out)
+		}
+		// The proxy request line carries the absolute target URL; Go
+		// normalizes a host-only URL with a trailing slash.
+		if got, _ := gotURL.Load().(string); strings.TrimSuffix(got, "/") != direct.URL {
+			t.Errorf("the proxy received %q, want the page URL %s", got, direct.URL)
+		}
+
+		model := fakeLLM(t, func(string) string { return "install with brew" })
+		pointExtractRelevantAt(t, model)
+		out, err = runExtractRelevantCmd(t, "--path", direct.URL, "--context", "installation", "--json")
+		if err != nil {
+			t.Fatalf("extract-relevant --path <url> failed on the proxy's 200: %v\n%s", err, out)
+		}
+		// The proxy request line carries the absolute target URL; Go
+		// normalizes a host-only URL with a trailing slash.
+		if got, _ := gotURL.Load().(string); strings.TrimSuffix(got, "/") != direct.URL {
+			t.Errorf("the proxy received %q, want the page URL %s", got, direct.URL)
+		}
+	})
+
+	t.Run("flaresolverr-receives-the-page-url", func(t *testing.T) {
+		t.Setenv("FETCH_PROXY_URL", "")
+		t.Setenv("FETCH_MAX_RETRIES", "0")
+		direct := remotePageServer(t, http.StatusForbidden, "<title>Just a moment...</title>")
+		var gotURL atomic.Value
+		flare := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var payload struct {
+				URL string `json:"url"`
+			}
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &payload)
+			gotURL.Store(payload.URL)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"status":"ok","message":"","solution":{"url":%q,"status":200,"response":%q}}`, direct.URL, remoteTestPage)
+		}))
+		t.Cleanup(flare.Close)
+		t.Setenv("FETCH_FLARESOLVERR_URL", flare.URL)
+
+		out, err := runLinksFields(t, "--url", direct.URL, "--json")
+		if err != nil {
+			t.Fatalf("extract-links --url failed on the rendered page: %v\n%s", err, out)
+		}
+		if !strings.Contains(out, "/docs") {
+			t.Errorf("extract-links did not read the rendered page: %q", out)
+		}
+		if got, _ := gotURL.Load().(string); got != direct.URL {
+			t.Errorf("the FlareSolverr payload carried url %q, want the page URL %s", got, direct.URL)
+		}
+
+		model := fakeLLM(t, func(string) string { return "install with brew" })
+		pointExtractRelevantAt(t, model)
+		out, err = runExtractRelevantCmd(t, "--path", direct.URL, "--context", "installation", "--json")
+		if err != nil {
+			t.Fatalf("extract-relevant --path <url> failed on the rendered page: %v\n%s", err, out)
+		}
+		if got, _ := gotURL.Load().(string); got != direct.URL {
+			t.Errorf("the FlareSolverr payload carried url %q, want the page URL %s", got, direct.URL)
+		}
+	})
+
+	t.Run("no-tier-configured-is-a-plain-direct-get", func(t *testing.T) {
+		t.Setenv("FETCH_PROXY_URL", "")
+		t.Setenv("FETCH_FLARESOLVERR_URL", "")
+		t.Setenv("FETCH_MAX_RETRIES", "0")
+		direct := remotePageServer(t, http.StatusForbidden, "blocked")
+
+		out, err := runLinksFields(t, "--url", direct.URL, "--json")
+		if err == nil || !strings.Contains(err.Error(), "403") {
+			t.Errorf("extract-links --url on an unescalated 403 returned %q, %v; want an error naming 403", out, err)
+		}
+		model := fakeLLM(t, func(string) string { return "install with brew" })
+		pointExtractRelevantAt(t, model)
+		out, err = runExtractRelevantCmd(t, "--path", direct.URL, "--context", "installation", "--json")
+		if err == nil || !strings.Contains(err.Error(), "403") {
+			t.Errorf("extract-relevant --path <url> on an unescalated 403 returned %q, %v; want an error naming 403", out, err)
+		}
+	})
 }
