@@ -488,7 +488,7 @@ func isURL(path string) bool {
 func processURL(cmd *cobra.Command, client *llmapi.LLMClient, url, via string, result *ExtractRelevantResult) error {
 	content, err := fetchURL(cmd.Context(), url, extractRelevantTimeout, via)
 	if err != nil {
-		return fmt.Errorf("failed to fetch URL: %w", err)
+		return err // bare, as extract-links gives it: one failure, one wording
 	}
 
 	// The page is whole up to the fetch cap, so its chunk total is exact.
