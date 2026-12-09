@@ -2,6 +2,7 @@ package commands
 
 import (
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -70,59 +71,71 @@ func TestExtractCommandsReportProxyTierInStructuredFormats(t *testing.T) {
 // model failed, so both commands still name the direct tier beside the error.
 func TestExtractCommandsKeepTierAfterModelFailure(t *testing.T) {
 	for _, command := range []string{"extract-relevant", "extract-links"} {
-		t.Run(command, func(t *testing.T) {
-			t.Setenv("FETCH_PROXY_URL", "")
-			t.Setenv("FETCH_FLARESOLVERR_URL", "")
-			page := remotePageServer(t, http.StatusOK, remoteTestPage)
-			failingLLM(t, http.StatusInternalServerError)
+		for _, format := range tierOutputFormats {
+			t.Run(command+"/"+format.name, func(t *testing.T) {
+				t.Setenv("FETCH_PROXY_URL", "")
+				t.Setenv("FETCH_FLARESOLVERR_URL", "")
+				page := remotePageServer(t, http.StatusOK, remoteTestPage)
+				failingLLM(t, http.StatusInternalServerError)
 
-			args := []string{command, "--context", "installation", "--json"}
-			if command == "extract-relevant" {
-				args = append(args, "--path", page.URL)
-			} else {
-				args = append(args, "--url", page.URL)
-			}
-			code, out, _ := runCLI(t, args...)
-			if code == 0 {
-				t.Fatalf("a model failure exited 0: %s", out)
-			}
-			doc := schemaDoc(t, out, true)
-			if got := doc["tier"]; got != "direct" {
-				t.Errorf("tier = %v, want direct on the partial result; payload=%s", got, out)
-			}
-			if got := doc["error"]; got == "" || got == nil {
-				t.Errorf("partial result has no model error: %s", out)
-			}
-		})
+				args := []string{command, "--context", "installation"}
+				if command == "extract-relevant" {
+					args = append(args, "--path", page.URL)
+				} else {
+					args = append(args, "--url", page.URL)
+				}
+				args = append(args, format.args...)
+				code, out, _ := runCLI(t, args...)
+				if code == 0 {
+					t.Fatalf("a model failure exited 0: %s", out)
+				}
+				doc := schemaDoc(t, out, format.asJSON)
+				if got := doc["tier"]; got != "direct" {
+					t.Errorf("tier = %v, want direct on the partial result; payload=%s", got, out)
+				}
+				errorKey := "error"
+				if format.minimal {
+					errorKey = "e"
+				}
+				if got := doc[errorKey]; got == "" || got == nil {
+					t.Errorf("partial result has no model error under %q: %s", errorKey, out)
+				}
+			})
+		}
 	}
 }
 
 // Defends the local-input boundary: a file never went through a fetch tier, so
 // no structured encoding invents one and --plain stays free of tier output.
-func TestExtractRelevantLocalFileOmitsTier(t *testing.T) {
+func TestExtractRelevantLocalPathOmitsTier(t *testing.T) {
 	formats := append([]tierOutputFormat{}, tierOutputFormats...)
 	formats = append(formats, tierOutputFormat{name: "plain", args: []string{"--plain"}})
-	for _, format := range formats {
-		t.Run(format.name, func(t *testing.T) {
-			pointExtractRelevantAt(t, fakeLLM(t, func(string) string { return "kept" }))
-			file := writeTemp(t, "page.txt", "local body")
-			args := []string{"extract-relevant", "--path", file, "--context", "body"}
-			args = append(args, format.args...)
-			code, out, _ := runCLI(t, args...)
-			if code != 0 {
-				t.Fatalf("exit %d, want 0: %s", code, out)
-			}
-			if format.name == "plain" {
-				if strings.Contains(out, "tier") {
-					t.Errorf("--plain gained tier output: %s", out)
+	for _, input := range []string{"file", "directory"} {
+		for _, format := range formats {
+			t.Run(input+"/"+format.name, func(t *testing.T) {
+				pointExtractRelevantAt(t, fakeLLM(t, func(string) string { return "kept" }))
+				path := writeTemp(t, "page.txt", "local body")
+				if input == "directory" {
+					path = filepath.Dir(path)
 				}
-				return
-			}
-			doc := schemaDoc(t, out, format.asJSON)
-			if tier, ok := doc["tier"]; ok {
-				t.Errorf("local result tier = %v, want the field omitted; payload=%s", tier, out)
-			}
-		})
+				args := []string{"extract-relevant", "--path", path, "--context", "body"}
+				args = append(args, format.args...)
+				code, out, _ := runCLI(t, args...)
+				if code != 0 {
+					t.Fatalf("exit %d, want 0: %s", code, out)
+				}
+				if format.name == "plain" {
+					if strings.Contains(out, "tier") {
+						t.Errorf("--plain gained tier output: %s", out)
+					}
+					return
+				}
+				doc := schemaDoc(t, out, format.asJSON)
+				if tier, ok := doc["tier"]; ok {
+					t.Errorf("local result tier = %v, want the field omitted; payload=%s", tier, out)
+				}
+			})
+		}
 	}
 }
 

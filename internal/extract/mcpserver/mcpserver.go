@@ -182,6 +182,7 @@ var tools = []tool{
 			"context":   prop("string", "What the links are wanted for (enables model ranking)"),
 			"timeout":   prop("integer", "HTTP timeout in seconds"),
 			"max_links": prop("integer", "Maximum links sent for ranking with context (default 100), within the 25,000-byte prompt cap"),
+			"via":       prop("string", "Routing: auto=full fallback ladder (default), or force a single tier (direct/proxy/flaresolverr)"),
 		}),
 		build: func(a args) ([]string, error) {
 			if err := need(a, "url"); err != nil {
@@ -190,6 +191,7 @@ var tools = []tool{
 			out := []string{"extract-links", "--url", a.str("url")}
 			out = a.flagStr(out, "context", "--context")
 			out = a.flagInt(out, "max_links", "--max-links")
+			out = a.flagStr(out, "via", "--via")
 			return a.flagInt(out, "timeout", "--timeout"), nil
 		},
 	},
@@ -203,6 +205,7 @@ var tools = []tool{
 			"concurrency": prop("integer", "Concurrent API calls for directory processing"),
 			"timeout":     prop("integer", "API call timeout in seconds"),
 			"max_chunks":  prop("integer", "Maximum chunks sent to the model per input file, page or URL (default 8); raise it to read past a truncated result"),
+			"via":         prop("string", "URL routing: auto=full fallback ladder (default), or force a single tier (direct/proxy/flaresolverr)"),
 		}),
 		build: func(a args) ([]string, error) {
 			if err := need(a, "path", "context"); err != nil {
@@ -216,6 +219,7 @@ var tools = []tool{
 			out = a.flagInt(out, "concurrency", "--concurrency")
 			// max_chunks passes through unchanged; the CLI rejects a bad value.
 			out = a.flagInt(out, "max_chunks", "--max-chunks")
+			out = a.flagStr(out, "via", "--via")
 			return a.flagInt(out, "timeout", "--timeout"), nil
 		},
 	},
