@@ -36,6 +36,8 @@ var (
 	extractRelevantMinimal     bool
 	extractRelevantPath        string
 	extractRelevantMaxChunks   int
+	extractRelevantVia         string
+	extractRelevantNoFallback  bool
 )
 
 // newLLMClient builds the model client for both commands. It is a variable so
@@ -250,6 +252,8 @@ API Configuration:
 	cmd.Flags().StringVar(&extractRelevantSchema, "schema", "", "JSON Schema the answer must follow: inline JSON (starts with {) or a file path; not with a directory --path")
 	cmd.Flags().BoolVar(&extractRelevantJSON, "json", false, "Output as JSON")
 	cmd.Flags().BoolVar(&extractRelevantMinimal, "min", false, "Output in minimal/token-optimized format")
+	cmd.Flags().StringVar(&extractRelevantVia, "via", fetch.ViaAuto, "URL routing: auto, direct, proxy, or flaresolverr")
+	cmd.Flags().BoolVar(&extractRelevantNoFallback, "no-fallback", false, "Direct URL fetch only (alias for --via direct)")
 
 	_ = cmd.MarkFlagRequired("path")
 	_ = cmd.MarkFlagRequired("context")
@@ -268,6 +272,13 @@ func runExtractRelevant(cmd *cobra.Command, args []string) error {
 	// Validate context is provided
 	if extractRelevantContext == "" {
 		return output.UsageError(fmt.Errorf("--context is required"))
+	}
+	if (cmd.Flags().Changed("via") || extractRelevantNoFallback) && !isURL(targetPath) {
+		return output.UsageError(errors.New("--via and --no-fallback require --path to be an HTTP/HTTPS URL"))
+	}
+	resolvedVia, err := resolveFetchVia(extractRelevantVia, extractRelevantNoFallback, fetch.LoadConfig(), false)
+	if err != nil {
+		return err
 	}
 	// Bad numbers and an unwritable -o are refused before any model call:
 	// --timeout 0 used to fail every call, and a bad -o failed after them all.
@@ -308,12 +319,11 @@ func runExtractRelevant(cmd *cobra.Command, args []string) error {
 
 	resetModelUse()
 	relevantCallSlots = make(chan struct{}, extractRelevantConcurrency)
-	var err error
 
 	// Check if target is a URL
 	if isURL(targetPath) {
 		result.URL = targetPath
-		err = processURL(cmd, client, targetPath, &result)
+		err = processURL(cmd, client, targetPath, resolvedVia, &result)
 	} else {
 		result.Path = targetPath
 
@@ -475,8 +485,8 @@ func isURL(path string) bool {
 }
 
 // processURL fetches and processes content from a URL
-func processURL(cmd *cobra.Command, client *llmapi.LLMClient, url string, result *ExtractRelevantResult) error {
-	content, err := fetchURL(cmd.Context(), url, extractRelevantTimeout)
+func processURL(cmd *cobra.Command, client *llmapi.LLMClient, url, via string, result *ExtractRelevantResult) error {
+	content, err := fetchURL(cmd.Context(), url, extractRelevantTimeout, via)
 	if err != nil {
 		return fmt.Errorf("failed to fetch URL: %w", err)
 	}
@@ -485,17 +495,17 @@ func processURL(cmd *cobra.Command, client *llmapi.LLMClient, url string, result
 	return keepChunkedRead(mapReduce(cmd.Context(), client, content, extractRelevantContext, extractRelevantMaxChunks, false), result)
 }
 
-// fetchCommandPage runs the URL commands through the same auto ladder as
-// fetch. Their flags set only the per-attempt timeout; the other settings stay
-// loaded from FETCH_* variables. The shared ladder accepts any 2xx, but these
-// commands need a whole page, so only 200 crosses this command boundary.
-func fetchCommandPage(ctx context.Context, rawURL string, timeout int, userAgent string) (*fetch.Result, error) {
+// fetchCommandPage runs the URL commands through the same ladder as fetch.
+// Their flags set the per-attempt timeout and routing mode; the other settings
+// stay loaded from FETCH_* variables. The shared ladder accepts any 2xx, but
+// these commands need a whole page, so only 200 crosses this command boundary.
+func fetchCommandPage(ctx context.Context, rawURL string, timeout int, userAgent, via string) (*fetch.Result, error) {
 	cfg := fetch.LoadConfig()
 	cfg.Timeout = timeout
 	if os.Getenv("FETCH_USER_AGENT") == "" {
 		cfg.UserAgent = userAgent
 	}
-	res := fetch.New(cfg).FetchContext(ctx, rawURL, fetch.ViaAuto)
+	res := fetch.New(cfg).FetchContext(ctx, rawURL, via)
 	if res.Err != nil {
 		return nil, res.Err
 	}
@@ -507,8 +517,8 @@ func fetchCommandPage(ctx context.Context, rawURL string, timeout int, userAgent
 
 // fetchURL fetches content from a URL and converts HTML to plain text. The
 // request runs under ctx, so a cancelled run stops every fetch tier.
-func fetchURL(ctx context.Context, url string, timeout int) (string, error) {
-	res, err := fetchCommandPage(ctx, url, timeout, "llm-extract/1.0 (extract-relevant)")
+func fetchURL(ctx context.Context, url string, timeout int, via string) (string, error) {
+	res, err := fetchCommandPage(ctx, url, timeout, "llm-extract/1.0 (extract-relevant)", via)
 	if err != nil {
 		return "", err
 	}

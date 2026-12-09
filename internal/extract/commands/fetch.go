@@ -267,6 +267,32 @@ Examples:
 	return cmd
 }
 
+func resolveFetchVia(via string, noFallback bool, cfg *fetch.Config, endpointFlags bool) (string, error) {
+	if noFallback {
+		via = fetch.ViaDirect
+	}
+	switch via {
+	case fetch.ViaAuto, fetch.ViaDirect, fetch.ViaProxy, fetch.ViaFlareSolverr:
+	default:
+		return "", output.UsageError(fmt.Errorf("invalid argument %q for \"--via\" flag: use auto, direct, proxy, or flaresolverr", via))
+	}
+	if via == fetch.ViaProxy && cfg.ProxyURL == "" {
+		remedy := "set FETCH_PROXY_URL"
+		if endpointFlags {
+			remedy += " or pass --proxy <url>"
+		}
+		return "", output.UsageError(fmt.Errorf("invalid argument \"proxy\" for \"--via\" flag: --via proxy requires a proxy URL: %s", remedy))
+	}
+	if via == fetch.ViaFlareSolverr && cfg.FlareSolverrURL == "" {
+		remedy := "set FETCH_FLARESOLVERR_URL"
+		if endpointFlags {
+			remedy += " or pass --flaresolverr <url>"
+		}
+		return "", output.UsageError(fmt.Errorf("invalid argument \"flaresolverr\" for \"--via\" flag: --via flaresolverr requires a FlareSolverr URL: %s", remedy))
+	}
+	return via, nil
+}
+
 func runFetch(cmd *cobra.Command, args []string) error {
 	// Checked before the URL so a bad cut never costs a request. The wording
 	// is cobra's own for a bad flag value, which ExitCodeFor reads as exit 2.
@@ -350,21 +376,11 @@ func runFetch(cmd *cobra.Command, args []string) error {
 	// Resolve routing before the request: --no-fallback is an alias for
 	// --via direct. An unknown mode, or a forced tier with no endpoint, is a
 	// usage error (exit 2) naming the missing env var or flag, because the
-	// same invocation can never succeed.
-	via := fetchVia
-	if fetchNoFallback {
-		via = fetch.ViaDirect
-	}
-	switch via {
-	case fetch.ViaAuto, fetch.ViaDirect, fetch.ViaProxy, fetch.ViaFlareSolverr:
-	default:
-		return output.UsageError(fmt.Errorf("invalid argument %q for \"--via\" flag: use auto, direct, proxy, or flaresolverr", via))
-	}
-	if via == fetch.ViaProxy && cfg.ProxyURL == "" {
-		return output.UsageError(errors.New("invalid argument \"proxy\" for \"--via\" flag: --via proxy requires a proxy URL: set FETCH_PROXY_URL or pass --proxy <url>"))
-	}
-	if via == fetch.ViaFlareSolverr && cfg.FlareSolverrURL == "" {
-		return output.UsageError(errors.New("invalid argument \"flaresolverr\" for \"--via\" flag: --via flaresolverr requires a FlareSolverr URL: set FETCH_FLARESOLVERR_URL or pass --flaresolverr <url>"))
+	// same invocation can never succeed. Commands without the endpoint flags
+	// name only the environment variables.
+	via, err := resolveFetchVia(fetchVia, fetchNoFallback, cfg, true)
+	if err != nil {
+		return err
 	}
 
 	res := fetch.New(cfg).Fetch(rawURL, via)
