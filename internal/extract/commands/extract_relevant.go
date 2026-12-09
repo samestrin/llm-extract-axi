@@ -485,80 +485,41 @@ func processURL(cmd *cobra.Command, client *llmapi.LLMClient, url string, result
 	return keepChunkedRead(mapReduce(cmd.Context(), client, content, extractRelevantContext, extractRelevantMaxChunks, false), result)
 }
 
-// maxRemoteBodyBytes caps the page body extract-relevant and extract-links
-// read into memory. It is the fetch tier's cap, so FETCH_MAX_BYTES moves all
-// three commands together. A variable so a test can lower it.
-var maxRemoteBodyBytes = loadRemoteBodyCap()
-
-// loadRemoteBodyCap reads the configured cap: 16 MiB unless FETCH_MAX_BYTES
-// sets another positive value.
-func loadRemoteBodyCap() int {
-	return fetch.LoadConfig().MaxBodyBytes
+// fetchCommandPage runs the URL commands through the same auto ladder as
+// fetch. Their flags set only the per-attempt timeout; the other settings stay
+// loaded from FETCH_* variables. The shared ladder accepts any 2xx, but these
+// commands need a whole page, so only 200 crosses this command boundary.
+func fetchCommandPage(ctx context.Context, rawURL string, timeout int, userAgent string) (*fetch.Result, error) {
+	cfg := fetch.LoadConfig()
+	cfg.Timeout = timeout
+	if os.Getenv("FETCH_USER_AGENT") == "" {
+		cfg.UserAgent = userAgent
+	}
+	res := fetch.New(cfg).FetchContext(ctx, rawURL, fetch.ViaAuto)
+	if res.Err != nil {
+		return nil, res.Err
+	}
+	if res.Status != http.StatusOK {
+		return nil, fmt.Errorf("HTTP error: %d %s", res.Status, http.StatusText(res.Status))
+	}
+	return res, nil
 }
 
 // fetchURL fetches content from a URL and converts HTML to plain text. The
-// request runs under ctx, so a cancelled run stops it; the client timeout
-// still bounds a single fetch.
+// request runs under ctx, so a cancelled run stops every fetch tier.
 func fetchURL(ctx context.Context, url string, timeout int) (string, error) {
-	client := &http.Client{
-		Timeout: time.Duration(timeout) * time.Second,
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return "", fmt.Errorf("failed to create request: %w", err)
-	}
-
-	// Set a reasonable User-Agent
-	req.Header.Set("User-Agent", "llm-extract/1.0 (extract-relevant)")
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("failed to fetch URL: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP error: %s", resp.Status)
-	}
-
-	contentType := resp.Header.Get("Content-Type")
-
-	body, err := readCappedBody(resp.Body)
+	res, err := fetchCommandPage(ctx, url, timeout, "llm-extract/1.0 (extract-relevant)")
 	if err != nil {
 		return "", err
 	}
 
 	// Check if it's HTML content
-	if strings.Contains(contentType, "text/html") || strings.Contains(contentType, "application/xhtml") {
-		return htmlToText(bytes.NewReader(body))
+	if strings.Contains(res.ContentType, "text/html") || strings.Contains(res.ContentType, "application/xhtml") {
+		return htmlToText(bytes.NewReader(res.Body))
 	}
 
 	// For non-HTML content, read as-is
-	return string(body), nil
-}
-
-// readCappedBody reads a response body of at most maxRemoteBodyBytes. It reads
-// one byte past the cap, as the fetch tier does: if that byte arrives the body
-// is larger than the cap and the read is an error, never a truncated page
-// handed on as if whole. LimitReader bounds memory against an endless body.
-func readCappedBody(r io.Reader) ([]byte, error) {
-	limit := maxRemoteBodyBytes
-	readN := int64(limit)
-	// Guard the +1 against overflow at the maximum cap, which would wrap
-	// negative and make LimitReader return an empty success.
-	if readN < math.MaxInt64 {
-		readN++
-	}
-	body, err := io.ReadAll(io.LimitReader(r, readN))
-	if err != nil {
-		return nil, fmt.Errorf("failed to read response: %w", err)
-	}
-	if len(body) > limit {
-		return nil, fmt.Errorf("%w: body exceeds %d-byte cap (raise it with FETCH_MAX_BYTES)", fetch.ErrTooLarge, limit)
-	}
-	return body, nil
+	return string(res.Body), nil
 }
 
 // htmlToText converts HTML content to clean plain text

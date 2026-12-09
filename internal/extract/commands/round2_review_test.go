@@ -468,9 +468,7 @@ func TestSetupResultIsStructured(t *testing.T) {
 // Defends EST-8259 item 10: a page over the size cap got the hint "Check the
 // URL is reachable, or raise --timeout", which cannot fix a size cap.
 func TestExtractLinksOverCapHintNamesTheCap(t *testing.T) {
-	prev := maxRemoteBodyBytes
-	maxRemoteBodyBytes = 16
-	t.Cleanup(func() { maxRemoteBodyBytes = prev })
+	t.Setenv("FETCH_MAX_BYTES", "16")
 	page, _ := hitCounter(t)
 
 	code, doc, out := runDoc(t, "extract-links", "--url", page)
