@@ -1232,6 +1232,32 @@ func TestExtractLinksMaxLinksDefaultAndAXIHelp(t *testing.T) {
 	}
 }
 
+// Defends the raise step's ceiling: at or above maxLinksCeiling the step must
+// be omitted rather than repeat or lower the value the caller gave, and just
+// under it the step must name exactly the ceiling. Called directly with
+// countBoundCut set, because a page with that many links cannot be served here.
+func TestExtractLinksHelpCapsRaiseAtCeiling(t *testing.T) {
+	saved := extractLinksMaxLinks
+	t.Cleanup(func() { extractLinksMaxLinks = saved })
+	result := ExtractLinksResult{
+		URL:           "https://example.com",
+		Links:         []LinkInfo{{Href: "https://example.com/a"}},
+		Truncated:     "cut",
+		countBoundCut: true,
+	}
+	for _, given := range []int{maxLinksCeiling, maxLinksCeiling + 1} {
+		extractLinksMaxLinks = given
+		if joined := fmt.Sprint(extractLinksHelp(result, nil)); strings.Contains(joined, "--max-links") {
+			t.Errorf("--max-links %d: help suggests a raise at or above the ceiling: %s", given, joined)
+		}
+	}
+	extractLinksMaxLinks = maxLinksCeiling - 1
+	help := extractLinksHelp(result, nil)
+	if last := help[len(help)-1]; !strings.HasSuffix(last, fmt.Sprintf("--max-links %d", maxLinksCeiling)) {
+		t.Errorf("--max-links %d: help does not raise to exactly the ceiling %d: %v", maxLinksCeiling-1, maxLinksCeiling, help)
+	}
+}
+
 // Defends the byte-only truncation next step: raising --max-links cannot help
 // when the count bound did not cut, so help[] must not suggest that retry.
 func TestExtractLinksMaxLinksHelpOmitsCountRaiseForByteOnlyCut(t *testing.T) {

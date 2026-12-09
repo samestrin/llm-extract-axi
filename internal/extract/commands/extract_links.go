@@ -148,9 +148,14 @@ const noLinksMessage = "no links found"
 
 // maxRankedLinks is the default --max-links count bound. maxLinksPromptBytes
 // is the hard byte bound on what --context ranking sends the model.
+// maxLinksCeiling is the largest --max-links the help[] raise step suggests:
+// every link costs at least 32 bytes of prompt JSON ({"index":0,"href":"",
+// "text":""},), so 10,000 links cannot fit in maxLinksPromptBytes and a higher
+// count bound cannot rank more.
 const (
 	maxRankedLinks      = 100
 	maxLinksPromptBytes = 25000
+	maxLinksCeiling     = 10000
 )
 
 // newExtractLinksCmd creates the extract-links command
@@ -325,11 +330,10 @@ func extractLinksHelp(result ExtractLinksResult, cause error) []string {
 	default:
 		help = []string{"Read the top link: llm-extract extract-relevant --path " + pathArg("links[0].href") + " --context '<what you need>'"}
 	}
-	if result.Truncated != "" && result.countBoundCut {
-		raised := extractLinksMaxLinks
-		if raised <= int(^uint(0)>>1)/2 {
-			raised *= 2
-		}
+	// At or above the ceiling a raise cannot rank more, and suggesting the given
+	// value or a lower one would not be a raise at all.
+	if result.Truncated != "" && result.countBoundCut && extractLinksMaxLinks < maxLinksCeiling {
+		raised := min(2*extractLinksMaxLinks, maxLinksCeiling)
 		help = append(help, fmt.Sprintf("Rank more links (the 25000-byte prompt cap still applies): llm-extract extract-links --url %s --context '<what you need>' --max-links %d", pathArg("url"), raised))
 	}
 	return help
