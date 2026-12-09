@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/samestrin/llm-extract-axi/v2/internal/support/fetch"
 )
@@ -200,6 +201,7 @@ func TestExtractCommandsTimeoutIsPerAttemptWithDefaultRetries(t *testing.T) {
 			}))
 			t.Cleanup(page.Close)
 
+			started := time.Now()
 			var out string
 			var err error
 			if command == "extract-relevant" {
@@ -211,6 +213,9 @@ func TestExtractCommandsTimeoutIsPerAttemptWithDefaultRetries(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf("third attempt should succeed under a per-attempt timeout: %v\n%s", err, out)
+			}
+			if elapsed := time.Since(started); elapsed >= 5*time.Second {
+				t.Fatalf("command took %s; --timeout 1 did not bound the first attempt below the 30s default", elapsed)
 			}
 			if attempts.Load() != 3 {
 				t.Errorf("attempts = %d, want one initial attempt and the default two retries", attempts.Load())
