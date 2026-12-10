@@ -50,6 +50,7 @@ type ExtractRelevantResult struct {
 	P               string   `json:"p,omitempty"`
 	URL             string   `json:"url,omitempty"`
 	U               string   `json:"u,omitempty"`
+	Tier            string   `json:"tier,omitempty"`
 	Context         string   `json:"context,omitempty"`
 	Ctx             string   `json:"ctx,omitempty"`
 	ExtractedParts  []string `json:"extracted_parts,omitempty"`
@@ -486,7 +487,8 @@ func isURL(path string) bool {
 
 // processURL fetches and processes content from a URL
 func processURL(cmd *cobra.Command, client *llmapi.LLMClient, url, via string, result *ExtractRelevantResult) error {
-	content, err := fetchURL(cmd.Context(), url, extractRelevantTimeout, via)
+	content, tier, err := fetchURL(cmd.Context(), url, extractRelevantTimeout, via)
+	result.Tier = string(tier)
 	if err != nil {
 		return err // bare, as extract-links gives it: one failure, one wording
 	}
@@ -517,19 +519,20 @@ func fetchCommandPage(ctx context.Context, rawURL string, timeout int, userAgent
 
 // fetchURL fetches content from a URL and converts HTML to plain text. The
 // request runs under ctx, so a cancelled run stops every fetch tier.
-func fetchURL(ctx context.Context, url string, timeout int, via string) (string, error) {
+func fetchURL(ctx context.Context, url string, timeout int, via string) (string, fetch.Tier, error) {
 	res, err := fetchCommandPage(ctx, url, timeout, "llm-extract/1.0 (extract-relevant)", via)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	// Check if it's HTML content
 	if strings.Contains(res.ContentType, "text/html") || strings.Contains(res.ContentType, "application/xhtml") {
-		return htmlToText(bytes.NewReader(res.Body))
+		text, err := htmlToText(bytes.NewReader(res.Body))
+		return text, res.Tier, err
 	}
 
 	// For non-HTML content, read as-is
-	return string(res.Body), nil
+	return string(res.Body), res.Tier, nil
 }
 
 // htmlToText converts HTML content to clean plain text
@@ -1048,6 +1051,7 @@ func outputExtractResult(cmd *cobra.Command, result ExtractRelevantResult) error
 		finalResult = ExtractRelevantResult{
 			P:    result.Path,
 			U:    result.URL,
+			Tier: result.Tier,
 			Ctx:  result.Context,
 			EP:   result.ExtractedParts,
 			TF:   &tf,

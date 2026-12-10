@@ -116,6 +116,7 @@ type LinkInfo struct {
 type ExtractLinksResult struct {
 	URL   string     `json:"url,omitempty"`
 	U     string     `json:"u,omitempty"`
+	Tier  string     `json:"tier,omitempty"`
 	Links []LinkInfo `json:"links,omitempty"`
 	L     []LinkInfo `json:"l,omitempty"`
 	// Total is a pointer so a successful run that found nothing prints
@@ -260,7 +261,8 @@ func runExtractLinks(cmd *cobra.Command, args []string) error {
 	// Rebuilding it with errors.New(result.Error) dropped the marker and
 	// exited 1, telling an agent a retry might fix a broken key configuration.
 	var cause error
-	links, err := fetchAndExtractLinks(cmd.Context(), extractLinksURL, extractLinksTimeout, resolvedVia)
+	links, tier, err := fetchAndExtractLinks(cmd.Context(), extractLinksURL, extractLinksTimeout, resolvedVia)
+	result.Tier = string(tier)
 	if err != nil {
 		cause = err
 		result.Error = err.Error()
@@ -395,12 +397,13 @@ func failedRankingTruncation(found, maxLinks int) string {
 
 // fetchAndExtractLinks fetches a URL and extracts all links with ranking. The
 // request runs under ctx, so a cancelled run stops every fetch tier.
-func fetchAndExtractLinks(ctx context.Context, targetURL string, timeout int, via string) ([]LinkInfo, error) {
+func fetchAndExtractLinks(ctx context.Context, targetURL string, timeout int, via string) ([]LinkInfo, fetch.Tier, error) {
 	res, err := fetchCommandPage(ctx, targetURL, timeout, "llm-extract/1.0 (extract-links)", via)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return extractLinksFromHTML(bytes.NewReader(res.Body), targetURL)
+	links, err := extractLinksFromHTML(bytes.NewReader(res.Body), targetURL)
+	return links, res.Tier, err
 }
 
 // extractLinksFromHTML parses HTML and extracts links with context and scoring
@@ -763,6 +766,7 @@ func outputExtractLinksResult(cmd *cobra.Command, result ExtractLinksResult) err
 		}
 		finalResult = ExtractLinksResult{
 			U:    result.URL,
+			Tier: result.Tier,
 			L:    minLinks,
 			N:    result.Total,
 			Msg:  result.Message,

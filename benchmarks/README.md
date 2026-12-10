@@ -12,13 +12,13 @@ On the committed fixture, a 15,411-byte documentation page:
 
 ```
 raw page      4240 tokens
---axi output  1432 tokens
+--axi output  1436 tokens
 ratio         3.0x (raw / --axi)
 ```
 
 `llm-extract extract-links --axi`, in its default heuristic mode, gives an agent every link on the page, ranked, with its text, score and section, in **3.0x fewer tokens** than the page itself.
 
-Measured on 2026-11-11 with the counter described below (1435 tokens then) and re-run on 2026-11-20 at `v2.1.0`: the shorter `help[]` line from `v2.0.0` (it names `<links[0].href>` instead of quoting the link) took 3 tokens off; the ratio is unchanged. Re-run on 2026-11-23 at `2a6c41a`, PR #77's merge commit, and on 2026-11-24 at the `v2.1.1` tag (`196d678`), with the same 4240 and 1432 counts both times. Re-counted on 2026-11-24 with tiktoken 0.14.0 on the `v2.1.1` output: 4503 vs 1517 tokens with `cl100k_base`, 4527 vs 1524 with `o200k_base`, a 2.97 ratio both times. Re-run on 2026-12-03 with the `v2.2.0` release-candidate binary, with the same 4240 and 1432 counts.
+Measured on 2026-11-11 with the counter described below (1435 tokens then) and re-run on 2026-11-20 at `v2.1.0`: the shorter `help[]` line from `v2.0.0` (it names `<links[0].href>` instead of quoting the link) took 3 tokens off; the ratio is unchanged. Re-run on 2026-11-23 at `2a6c41a`, PR #77's merge commit, and on 2026-11-24 at the `v2.1.1` tag (`196d678`), with the same 4240 and 1432 counts both times. Re-counted on 2026-11-24 with tiktoken 0.14.0 on the `v2.1.1` output: 4503 vs 1517 tokens with `cl100k_base`, 4527 vs 1524 with `o200k_base`, a 2.97 ratio both times. Re-run on 2026-12-03 with the `v2.2.0` release-candidate binary, with the same 4240 and 1432 counts. Re-run on 2026-12-09 with the serving `tier` in the result: 4240 raw-page tokens and 1436 extracted-output tokens, with the ratio unchanged.
 
 Every figure above comes from [`results-tokens.json`](results-tokens.json), which names the version and date it was measured on. `TestQuotedTokenCountsMatchARun` (`benchmarks/tokens/main_test.go`) fails when a fresh run of the counter disagrees with that file, or when this page or the catalog entry quotes anything else. The tiktoken counts need the `tiktoken` Python package and its vocabulary, so CI does not re-run them; re-count them by hand when the output changes.
 

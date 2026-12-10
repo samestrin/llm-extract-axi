@@ -29,10 +29,10 @@ func remotePageServer(t *testing.T, status int, body string) *httptest.Server {
 
 func fetchRemoteForCommand(command, targetURL string, timeout int) (string, []LinkInfo, error) {
 	if command == "extract-relevant" {
-		text, err := fetchURL(context.Background(), targetURL, timeout, fetch.ViaAuto)
+		text, _, err := fetchURL(context.Background(), targetURL, timeout, fetch.ViaAuto)
 		return text, nil, err
 	}
-	links, err := fetchAndExtractLinks(context.Background(), targetURL, timeout, fetch.ViaAuto)
+	links, _, err := fetchAndExtractLinks(context.Background(), targetURL, timeout, fetch.ViaAuto)
 	return "", links, err
 }
 

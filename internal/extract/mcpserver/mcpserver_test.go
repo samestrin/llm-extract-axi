@@ -80,6 +80,12 @@ func TestBuildMapsArguments(t *testing.T) {
 			[]string{"extract-links", "--url", "http://x", "--context", "c", "--timeout", "3"}},
 		{"extract_links", `{"url":"http://x","context":"c","max_links":7}`,
 			[]string{"extract-links", "--url", "http://x", "--context", "c", "--max-links", "7"}},
+		// Epic 31 T2: both extraction tools pass the selected serving tier to
+		// the CLI; via=direct covers direct-only routing without no_fallback.
+		{"extract_links", `{"url":"http://x","via":"proxy","timeout":3}`,
+			[]string{"extract-links", "--url", "http://x", "--via", "proxy", "--timeout", "3"}},
+		{"extract_relevant", `{"path":"http://x","context":"c","via":"direct"}`,
+			[]string{"extract-relevant", "--path", "http://x", "--context", "c", "--via", "direct"}},
 		{"extract_relevant", `{"path":"p","context":"c","concurrency":4}`,
 			[]string{"extract-relevant", "--path", "p", "--context", "c", "--concurrency", "4"}},
 		// Epic 13 T5: schema passes through unchanged, inline JSON or file
@@ -451,9 +457,9 @@ func mcpLinksPage(t *testing.T, status int) string {
 
 // Defends what an MCP caller receives now that TOON is the CLI's default: the
 // server injects no --plain and adds no logic, so a tool result is the CLI's
-// TOON, help[] included, and a failure carries the TOON error document after
-// the exit status. A server that starts rewriting the output, or a CLI whose
-// default drifts, changes these strings.
+// TOON, help[] and the serving tier included, and a failure carries the TOON
+// error document after the exit status. A server that starts rewriting the
+// output, or a CLI whose default drifts, changes these strings.
 func TestRunReturnsTheCLIsTOON(t *testing.T) {
 	bin := buildCLI(t)
 	t.Setenv("FETCH_MAX_RETRIES", "0")
@@ -469,6 +475,7 @@ func TestRunReturnsTheCLIsTOON(t *testing.T) {
 links[2]{href,score,section,text}:
   "{{U}}/start",100,Start here,Start here
   "{{U}}/more",40,Start here,More
+tier: direct
 total: 2
 url: "{{U}}"
 `, "{{U}}", ok)
