@@ -637,3 +637,55 @@ func TestReadmeLimitsFetchLadderClaimMatchesTheCode(t *testing.T) {
 		}
 	})
 }
+
+// TestReadmeAndSkillNameViaForBothURLCommands defends the epic 31 T3 docs
+// contract: the README command table, the committed Agent Skill and the
+// setupSkill constant must each name `--via` on BOTH URL commands, so a docs
+// reshuffle cannot leave an agent telling a user a flag the commands do not
+// have. Delete the `--via` text from either README table row (or the skill
+// bullet) and this fails; the two skill surfaces are compared through the
+// same check, and TestCommittedSkillMatchesSetupSkill keeps them identical.
+func TestReadmeAndSkillNameViaForBothURLCommands(t *testing.T) {
+	urlCommands := []string{"extract-links", "extract-relevant"}
+
+	usage := readmeSection(t, "Usage")
+	for _, cmd := range urlCommands {
+		row := ""
+		for _, line := range strings.Split(usage, "\n") {
+			if strings.HasPrefix(line, "| `llm-extract "+cmd+" ") {
+				row = line
+				break
+			}
+		}
+		if row == "" {
+			t.Errorf("README ## Usage command table no longer has a row for llm-extract %s", cmd)
+			continue
+		}
+		if !strings.Contains(row, "`--via`") {
+			t.Errorf("README Usage row for llm-extract %s no longer names `--via`", cmd)
+		}
+	}
+
+	surfaces := map[string]string{
+		"integrations/claude-code/skill/SKILL.md": readRepoFile(t, "integrations/claude-code/skill/SKILL.md"),
+		"setupSkill": setupSkill,
+	}
+	for _, cmd := range urlCommands {
+		for name, text := range surfaces {
+			bullet := ""
+			for _, line := range strings.Split(text, "\n") {
+				if strings.HasPrefix(line, "- `llm-extract "+cmd+" ") {
+					bullet = line
+					break
+				}
+			}
+			if bullet == "" {
+				t.Errorf("%s no longer has a bullet for llm-extract %s", name, cmd)
+				continue
+			}
+			if !strings.Contains(bullet, "--via") {
+				t.Errorf("%s bullet for llm-extract %s no longer names --via", name, cmd)
+			}
+		}
+	}
+}
