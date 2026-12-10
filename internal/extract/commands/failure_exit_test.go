@@ -85,8 +85,8 @@ func TestExtractLinksFetchErrorExitsNonZero(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &got); err != nil {
 		t.Fatalf("output is not JSON: %v\n%s", err, out)
 	}
-	if !strings.Contains(got.Error, "404") {
-		t.Errorf("the JSON does not carry the 404: %+v", got)
+	if !strings.Contains(got.Error, "direct tier: HTTP 404") {
+		t.Errorf("the JSON does not carry the tier and the 404: %+v", got)
 	}
 	if stderr != "" {
 		t.Errorf("the error went to stderr as well as stdout: %q", stderr)
@@ -186,8 +186,8 @@ func TestExtractRelevantFetchErrorExitsNonZero(t *testing.T) {
 	if code == 0 {
 		t.Fatalf("a 404 exited 0:\n%s", out)
 	}
-	if got := decodeExtractResult(t, out); !strings.Contains(got.Error, "404") {
-		t.Errorf("the JSON does not carry the 404: %+v", got)
+	if got := decodeExtractResult(t, out); !strings.Contains(got.Error, "direct tier: HTTP 404") {
+		t.Errorf("the JSON does not carry the tier and the 404: %+v", got)
 	}
 }
 

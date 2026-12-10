@@ -87,8 +87,8 @@ func TestFetchCmdFailuresAreErrors(t *testing.T) {
 			t.Errorf("%v: code=%d out=%q err=%q", args, code, out, errOut)
 		}
 	}
-	if _, e, _ := runFetchCmd(t, srv404.URL); !strings.Contains(e, "404") {
-		t.Errorf("error does not name the status: %q", e)
+	if _, e, _ := runFetchCmd(t, srv404.URL); !strings.Contains(e, "direct tier: HTTP 404") {
+		t.Errorf("error does not name the tier and the status: %q", e)
 	}
 }
 

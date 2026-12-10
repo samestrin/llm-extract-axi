@@ -512,7 +512,7 @@ func fetchCommandPage(ctx context.Context, rawURL string, timeout int, userAgent
 		return nil, res.Err
 	}
 	if res.Status != http.StatusOK {
-		return nil, fmt.Errorf("HTTP error: %d %s", res.Status, http.StatusText(res.Status))
+		return nil, fmt.Errorf("%s tier: HTTP error: %d %s", res.Tier, res.Status, http.StatusText(res.Status))
 	}
 	return res, nil
 }

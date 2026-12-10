@@ -131,8 +131,8 @@ func TestExtractCommandsDirectOnlyNeverContactsFallbacks(t *testing.T) {
 				pointExtractRelevantAt(t, model)
 
 				code, out, errOut := runRemoteRoutingCommand(command, direct.URL, routing...)
-				if code == 0 || !strings.Contains(out+errOut, "403") {
-					t.Fatalf("exit code = %d, error = %q; want a failure naming 403", code, out+errOut)
+				if code == 0 || !strings.Contains(out+errOut, "direct tier: HTTP 403") {
+					t.Fatalf("exit code = %d, error = %q; want a failure naming the direct tier and 403", code, out+errOut)
 				}
 				if directHits.Load() == 0 {
 					t.Error("the direct tier was not requested")

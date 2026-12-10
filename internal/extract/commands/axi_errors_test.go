@@ -97,8 +97,8 @@ func TestAXIErrorsGoToStdoutAsTOON(t *testing.T) {
 		{"no API key", []string{"extract-relevant", "--path", ".", "--context", "x", "--axi"}, 2, "API key", "OPENAI_API_KEY"},
 		{"fetch bad URL", []string{"fetch", "not-a-url", "--axi"}, 2, "invalid URL", "http://"},
 		{"extract-links bad URL", []string{"extract-links", "--url", "ftp://x", "--axi"}, 2, "invalid URL", "http://"},
-		{"failed fetch", []string{"fetch", down, "--axi"}, 1, "500", "fetch --help"},
-		{"failed fetch, default", []string{"fetch", down}, 1, "500", "fetch --help"},
+		{"failed fetch", []string{"fetch", down, "--axi"}, 1, "direct tier: HTTP 500", "fetch --help"},
+		{"failed fetch, default", []string{"fetch", down}, 1, "direct tier: HTTP 500", "fetch --help"},
 		{"unknown command", []string{"no-such-command", "--axi"}, 2, `"no-such-command"`, "llm-extract --help"},
 		{"required flag", []string{"extract-links", "--axi"}, 2, `"url"`, "extract-links --help"},
 	}
@@ -150,14 +150,14 @@ func TestAXIExtractRelevantOutputFileFailureStillPrintsError(t *testing.T) {
 		t.Errorf("stderr is not empty under --axi: %q", stderr)
 	}
 	written, err := os.ReadFile(out)
-	if err != nil || !strings.Contains(string(written), "404") {
+	if err != nil || !strings.Contains(string(written), "direct tier: HTTP 404") {
 		t.Errorf("the output file does not carry the error: %v %q", err, written)
 	}
 	noProseSummary(t, stdout)
 	// The whole stream, not a slice of it: one decodable TOON document.
 	doc := axiError(t, stdout)
-	if msg, _ := doc["message"].(string); !strings.Contains(msg, "404") {
-		t.Errorf("message %q does not carry the 404", msg)
+	if msg, _ := doc["message"].(string); !strings.Contains(msg, "direct tier: HTTP 404") {
+		t.Errorf("message %q does not carry the tier and the 404", msg)
 	}
 	// Two concatenated TOON documents decode without error (the last wins), so
 	// decoding alone does not prove there is only one.
@@ -232,8 +232,8 @@ func TestAXIReportedResultErrorIsPrintedOnce(t *testing.T) {
 		t.Fatalf("stdout is not one TOON document: %v\n%s", err, stdout)
 	}
 	doc, _ := v.(map[string]any)
-	if msg, _ := doc["error"].(string); !strings.Contains(msg, "404") {
-		t.Errorf("the result does not carry the 404:\n%s", stdout)
+	if msg, _ := doc["error"].(string); !strings.Contains(msg, "direct tier: HTTP 404") {
+		t.Errorf("the result does not carry the tier and the 404:\n%s", stdout)
 	}
 	if strings.Count(stdout, "404") != 1 {
 		t.Errorf("the error is printed more than once:\n%s", stdout)
