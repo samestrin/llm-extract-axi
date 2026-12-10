@@ -675,8 +675,9 @@ func TestFailedResultNamesTierThatRanLast(t *testing.T) {
 				t.Errorf("error names a tier %d times, want once: %q", n, msg)
 			}
 			// "proxy" is an ordinary word in a proxy error, but "flaresolverr"
-			// is only ever the tier's name: say it once.
-			if c.tier == TierFlareSolverr && strings.Count(msg, string(c.tier)) != 1 {
+			// names the tier in a render error: say it once. The forced
+			// unconfigured case also names the --via value and the env var.
+			if c.tier == TierFlareSolverr && !strings.Contains(msg, "--via") && strings.Count(msg, string(c.tier)) != 1 {
 				t.Errorf("error names %s more than once: %q", c.tier, msg)
 			}
 			if c.sentinel != nil && !errors.Is(res.Err, c.sentinel) {

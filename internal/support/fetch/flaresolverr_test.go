@@ -329,7 +329,7 @@ func TestFlareSolverrUnreachableIsError(t *testing.T) {
 	cfg.FlareSolverrURL = deadURL
 	res := New(cfg).Fetch("https://target/", ViaFlareSolverr)
 
-	if res.Err == nil || !strings.Contains(res.Err.Error(), "flaresolverr unreachable") {
+	if res.Err == nil || !strings.Contains(res.Err.Error(), "flaresolverr tier: unreachable") {
 		t.Fatalf("want an unreachable error, got %v", res.Err)
 	}
 }
