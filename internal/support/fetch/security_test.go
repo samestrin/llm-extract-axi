@@ -221,7 +221,7 @@ func TestFlareSolverrUnreachableErrorRedactsCredentials(t *testing.T) {
 	if strings.Contains(res.Err.Error(), "secretpw") {
 		t.Errorf("error leaked the FlareSolverr endpoint password: %q", res.Err.Error())
 	}
-	if !strings.Contains(res.Err.Error(), "flaresolverr unreachable") {
+	if !strings.Contains(res.Err.Error(), "flaresolverr tier: unreachable") {
 		t.Errorf("error does not name the failure: %q", res.Err.Error())
 	}
 }

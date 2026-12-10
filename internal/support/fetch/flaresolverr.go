@@ -113,7 +113,7 @@ func (f *Fetcher) attemptFlareSolverrRetry(ctx context.Context, rawURL string) *
 		// proxy error, a residual block): that is a failed fetch, never a
 		// success body that happens to be an interstitial.
 		if renderFailed(res.Body) {
-			res.Err = errors.New("flaresolverr render failed: the rendered body is an error or block page")
+			res.Err = errors.New("render failed: the rendered body is an error or block page")
 			res.Body, res.Bytes = nil, 0
 		} else if err := statusError(res); err != nil {
 			res.Err = err
@@ -149,7 +149,7 @@ func (f *Fetcher) attemptFlareSolverr(ctx context.Context, rawURL string) *Resul
 
 	payload, err := json.Marshal(reqBody)
 	if err != nil {
-		res.Err = fmt.Errorf("flaresolverr marshal failed: %w", err)
+		res.Err = fmt.Errorf("marshal failed: %w", err)
 		return res
 	}
 
@@ -158,14 +158,14 @@ func (f *Fetcher) attemptFlareSolverr(ctx context.Context, rawURL string) *Resul
 	if err != nil {
 		// The build error echoes the endpoint URL, which may carry
 		// credentials: never print them.
-		res.Err = fmt.Errorf("flaresolverr request build failed: %s", redactCreds(err.Error()))
+		res.Err = fmt.Errorf("request build failed: %s", redactCreds(err.Error()))
 		return res
 	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		res.Err = f.redactErr(fmt.Errorf("flaresolverr unreachable: %w", err))
+		res.Err = f.redactErr(fmt.Errorf("unreachable: %w", err))
 		return res
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -178,7 +178,7 @@ func (f *Fetcher) attemptFlareSolverr(ctx context.Context, rawURL string) *Resul
 	limit := int64(f.maxBytes())*2 + 1<<20
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		res.Err = f.redactErr(fmt.Errorf("flaresolverr read failed: %w", err))
+		res.Err = f.redactErr(fmt.Errorf("read failed: %w", err))
 		return res
 	}
 	if int64(len(raw)) > limit {
@@ -188,12 +188,12 @@ func (f *Fetcher) attemptFlareSolverr(ctx context.Context, rawURL string) *Resul
 
 	var fr flareResponse
 	if err := json.Unmarshal(raw, &fr); err != nil {
-		res.Err = fmt.Errorf("flaresolverr bad response: %w", err)
+		res.Err = fmt.Errorf("bad response: %w", err)
 		res.Status = resp.StatusCode
 		return res
 	}
 	if fr.Status != "ok" {
-		res.Err = fmt.Errorf("flaresolverr error: %s", redactCreds(fr.Message))
+		res.Err = fmt.Errorf("FlareSolverr reported an error: %s", redactCreds(fr.Message))
 		res.Status = fr.Solution.Status
 		return res
 	}

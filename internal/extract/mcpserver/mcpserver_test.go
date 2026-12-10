@@ -489,7 +489,7 @@ url: "{{U}}"
 		t.Fatalf("a 404 came back as success: %s", text(t, r.Content))
 	}
 	wantFail := strings.ReplaceAll(`llm-extract extract-links failed: exit status 1
-error: HTTP 404 Not Found
+error: "direct tier: HTTP 404 Not Found"
 help[2]: "Check the URL is reachable, or raise --timeout, then run the command again",Run 'llm-extract extract-links --help' for usage
 url: "{{U}}"`, "{{U}}", missing)
 	if got := r.Content[0].(*mcp.TextContent).Text; got != wantFail {

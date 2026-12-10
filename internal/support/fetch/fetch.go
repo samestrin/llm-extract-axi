@@ -224,6 +224,10 @@ func (f *Fetcher) Fetch(rawURL string, via string) *Result {
 // FetchContext retrieves rawURL with the routing mode via (see the Via
 // constants), stopping retries and escalation when ctx is done.
 //
+// A failed result's Err starts with the tier that ran last, as
+// "<tier> tier: <reason>", so a caller can tell whether the direct GET, the
+// proxy or the renderer failed. The reason stays wrapped for errors.Is.
+//
 // ViaAuto runs the failure-type-routed ladder, as in llm-tools:
 //
 //	direct ──403/429/5xx/conn──▶ proxy ──JS challenge──▶ flaresolverr
@@ -234,6 +238,22 @@ func (f *Fetcher) Fetch(rawURL string, via string) *Result {
 // where the URL comes from. With neither proxy nor FlareSolverr configured,
 // ViaAuto is exactly the direct GET: every escalation branch is skipped.
 func (f *Fetcher) FetchContext(ctx context.Context, rawURL, via string) *Result {
+	return withTier(f.fetchContext(ctx, rawURL, via))
+}
+
+// withTier prefixes a failed result's error with its tier. The cancel paths
+// already wrap in the same form, so an error that starts with it is left
+// alone rather than naming the tier twice. It runs after redactErr, so the
+// wrapped text is already credential-free.
+func withTier(res *Result) *Result {
+	prefix := string(res.Tier) + " tier: "
+	if res.Err != nil && !strings.HasPrefix(res.Err.Error(), prefix) {
+		res.Err = fmt.Errorf("%s%w", prefix, res.Err)
+	}
+	return res
+}
+
+func (f *Fetcher) fetchContext(ctx context.Context, rawURL, via string) *Result {
 	switch via {
 	case ViaDirect:
 		return f.attemptDirect(ctx, rawURL)

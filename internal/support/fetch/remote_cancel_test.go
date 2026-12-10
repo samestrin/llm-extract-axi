@@ -129,8 +129,8 @@ func TestFetchContextCancelFlareSolverrInFlightNamesTierOnce(t *testing.T) {
 	cancel()
 	res := awaitCancelResult(t, resultC)
 	assertCancelledResult(t, res, TierFlareSolverr)
-	if !strings.HasPrefix(res.Err.Error(), "flaresolverr unreachable: ") {
-		t.Errorf("error = %q, want the existing FlareSolverr transport prefix", res.Err)
+	if !strings.HasPrefix(res.Err.Error(), "flaresolverr tier: unreachable: ") {
+		t.Errorf("error = %q, want the tier-named FlareSolverr transport prefix", res.Err)
 	}
 	if got := strings.Count(res.Err.Error(), string(TierFlareSolverr)); got != 1 {
 		t.Errorf("error names FlareSolverr %d times, want once: %v", got, res.Err)
