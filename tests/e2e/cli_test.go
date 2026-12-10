@@ -121,7 +121,7 @@ func TestCLIExtractLinksFetchErrorExitsNonZero(t *testing.T) {
 	if err := cmd.Run(); err == nil {
 		t.Fatalf("a 404 exited 0; stdout=%q", stdout.String())
 	}
-	if !strings.Contains(stdout.String(), "404") || stderr.Len() != 0 {
+	if !strings.Contains(stdout.String(), "direct tier: HTTP 404") || stderr.Len() != 0 {
 		t.Errorf("stdout=%q stderr=%q", stdout.String(), stderr.String())
 	}
 }

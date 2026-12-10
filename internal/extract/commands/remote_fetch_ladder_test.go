@@ -110,8 +110,8 @@ func TestExtractCommandsRejectNon200WithoutFallback(t *testing.T) {
 				page := remotePageServer(t, status, remoteTestPage)
 
 				text, links, err := fetchRemoteForCommand(command, page.URL, 1)
-				if err == nil || !strings.Contains(err.Error(), fmt.Sprint(status)) {
-					t.Fatalf("status %d returned text %q, links %+v, error %v; want an error naming the status", status, text, links, err)
+				if err == nil || !strings.Contains(err.Error(), "direct tier: ") || !strings.Contains(err.Error(), fmt.Sprint(status)) {
+					t.Fatalf("status %d returned text %q, links %+v, error %v; want an error naming the direct tier and the status", status, text, links, err)
 				}
 				if status != http.StatusForbidden && !strings.Contains(err.Error(), "HTTP error:") {
 					t.Errorf("status %d error = %q, want HTTP error wording", status, err)
@@ -166,8 +166,8 @@ func TestExtractCommandsReturnFailedProxyError(t *testing.T) {
 			t.Setenv("FETCH_PROXY_URL", proxy.URL)
 
 			text, links, err := fetchRemoteForCommand(command, direct.URL, 1)
-			if err == nil || !strings.Contains(err.Error(), "502") {
-				t.Fatalf("failed proxy returned text %q, links %+v, error %v; want its 502 error", text, links, err)
+			if err == nil || !strings.Contains(err.Error(), "proxy tier: HTTP 502") {
+				t.Fatalf("failed proxy returned text %q, links %+v, error %v; want its 502 error under the proxy tier", text, links, err)
 			}
 			if text != "" || len(links) != 0 {
 				t.Errorf("failed proxy produced content: text %q, links %+v", text, links)

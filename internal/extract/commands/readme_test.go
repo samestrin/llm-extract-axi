@@ -626,14 +626,14 @@ func TestReadmeLimitsFetchLadderClaimMatchesTheCode(t *testing.T) {
 		direct := remotePageServer(t, http.StatusForbidden, "blocked")
 
 		out, err := runLinksFields(t, "--url", direct.URL, "--json")
-		if err == nil || !strings.Contains(err.Error(), "403") {
-			t.Errorf("extract-links --url on an unescalated 403 returned %q, %v; want an error naming 403", out, err)
+		if err == nil || !strings.Contains(err.Error(), "direct tier: HTTP 403") {
+			t.Errorf("extract-links --url on an unescalated 403 returned %q, %v; want an error naming the direct tier and 403", out, err)
 		}
 		model := fakeLLM(t, func(string) string { return "install with brew" })
 		pointExtractRelevantAt(t, model)
 		out, err = runExtractRelevantCmd(t, "--path", direct.URL, "--context", "installation", "--json")
-		if err == nil || !strings.Contains(err.Error(), "403") {
-			t.Errorf("extract-relevant --path <url> on an unescalated 403 returned %q, %v; want an error naming 403", out, err)
+		if err == nil || !strings.Contains(err.Error(), "direct tier: HTTP 403") {
+			t.Errorf("extract-relevant --path <url> on an unescalated 403 returned %q, %v; want an error naming the direct tier and 403", out, err)
 		}
 	})
 }
