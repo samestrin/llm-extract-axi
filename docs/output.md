@@ -73,7 +73,9 @@ A schema that cannot be used is a usage error (exit 2) before any model call: a 
 
 ## Failures
 
-A failed fetch or a failed model call exits non-zero from both `extract-links` and `extract-relevant`, with the reason on stdout in the active format (see below). The output is still printed and carries the error: an `ERROR: <reason>` line under `--plain`, the `error` field in TOON and `--json`. An unusable model-key configuration is a usage error (exit 2) in both commands: no API key set, or only `ANTHROPIC_API_KEY` set with no `OPENAI_BASE_URL`. `extract-relevant` fails before doing any work; `extract-links --context` fetches the page, makes no model call and reports the error beside its unranked links. The client speaks the OpenAI-compatible API and never sends an Anthropic key to the OpenAI default.
+A failed fetch or a failed model call exits non-zero from both `extract-links` and `extract-relevant`, with the reason on stdout in the active format (see below).
+
+A failed URL read — on `fetch`, `extract-links --url` and `extract-relevant --path <url>` alike — names the tier that ran last: its error starts with `direct tier: `, `proxy tier: ` or `flaresolverr tier: `, so a failed read says which attempt failed. A real one, straight from a test run: `direct tier: HTTP 404 Not Found`. The reason after the tier prefix is the ladder's own error, credential-free (any `user:pass` in a proxy URL stays masked), and a cancelled read carries the same prefix once, never doubled. The output is still printed and carries the error: an `ERROR: <reason>` line under `--plain`, the `error` field in TOON and `--json`. An unusable model-key configuration is a usage error (exit 2) in both commands: no API key set, or only `ANTHROPIC_API_KEY` set with no `OPENAI_BASE_URL`. `extract-relevant` fails before doing any work; `extract-links --context` fetches the page, makes no model call and reports the error beside its unranked links. The client speaks the OpenAI-compatible API and never sends an Anthropic key to the OpenAI default.
 
 A partial result is kept and says it is partial, but the exit is still non-zero:
 
