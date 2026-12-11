@@ -307,7 +307,7 @@ func TestHtmlToText(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := htmlToText(strings.NewReader(tt.html))
+			result, _, err := htmlToText(strings.NewReader(tt.html))
 			if err != nil {
 				t.Fatalf("htmlToText failed: %v", err)
 			}
