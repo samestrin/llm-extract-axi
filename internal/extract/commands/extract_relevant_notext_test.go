@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,8 @@ func TestExtractRelevantURLWithNoTextIsAnError(t *testing.T) {
 		{"script only", `<html><head><script>window.app()</script></head><body><script src="/app.js"></script></body></html>`, ""},
 		{"title over an empty root", `<html><head><title>App</title></head><body><div id=root></div></body></html>`, "App"},
 		{"whitespace body", "<html><body><p>  \n\t </p></body></html>", ""},
+		// A title over two lines once left its second line looking like text.
+		{"title over two lines", "<html><head><title>My\n  App</title></head><body><div id=root></div></body></html>", "My App"},
 	}
 	for _, p := range pages {
 		t.Run(p.name, func(t *testing.T) {
@@ -64,5 +67,44 @@ func TestExtractRelevantURLWithNoTextIsAnError(t *testing.T) {
 				t.Errorf("%d model calls under --axi for a page with no text", n)
 			}
 		})
+	}
+}
+
+// Defends against the check refusing a real page: text after the title, a
+// heading with no title, a heading that repeats the title, and text only in
+// bare <div>s under a title are all readable; a page that converts to
+// nothing, whitespace or a lone title line is not.
+func TestCheckReadableTextBothWays(t *testing.T) {
+	readable := []string{
+		`<html><head><title>Docs</title></head><body><p>install with brew</p></body></html>`,
+		`<html><body><h1>Hello</h1></body></html>`,
+		`<html><head><title>T</title></head><body><h1>T</h1></body></html>`,
+		`<html><head><title>Docs</title></head><body><div>text in a bare div</div></body></html>`,
+		`<html><body><div>text in a bare div</div></body></html>`,
+		`<html><body><p>#</p></body></html>`,
+	}
+	for _, html := range readable {
+		text, title, err := htmlToText(strings.NewReader(html))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkReadableText(text, title); err != nil {
+			t.Errorf("%s: refused as %v (text %q)", html, err, text)
+		}
+	}
+	empty := []string{
+		`<html><body></body></html>`,
+		`<html><head><title> </title></head><body><p> </p></body></html>`,
+		`<html><head><title>App</title></head><body><div id=root></div></body></html>`,
+		`<html><head><title>App</title><script>x()</script></head><body><noscript>Enable JavaScript</noscript></body></html>`,
+	}
+	for _, html := range empty {
+		text, title, err := htmlToText(strings.NewReader(html))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkReadableText(text, title); !errors.Is(err, errNoReadableText) {
+			t.Errorf("%s: err = %v, want errNoReadableText (text %q)", html, err, text)
+		}
 	}
 }

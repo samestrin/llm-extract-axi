@@ -119,6 +119,8 @@ type ExtractRelevantResult struct {
 	// reduceNotes holds a note per input whose parts were left unreduced; it
 	// becomes Message.
 	reduceNotes []string
+	// cause is the run's error, kept so help[] can name the fix for it.
+	cause error
 }
 
 // noRelevantMessage is the explicit zero-result message.
@@ -351,6 +353,7 @@ func runExtractRelevant(cmd *cobra.Command, args []string) error {
 
 	if err != nil {
 		result.Error = err.Error()
+		result.cause = err
 		var invalid *invalidOutputError
 		if errors.As(err, &invalid) {
 			result.InvalidOutput = invalid.output
@@ -527,19 +530,45 @@ func fetchURL(ctx context.Context, url string, timeout int, via string) (string,
 
 	// Check if it's HTML content
 	if strings.Contains(res.ContentType, "text/html") || strings.Contains(res.ContentType, "application/xhtml") {
-		text, err := htmlToText(bytes.NewReader(res.Body))
-		return text, res.Tier, err
+		text, title, err := htmlToText(bytes.NewReader(res.Body))
+		if err != nil {
+			return "", res.Tier, err
+		}
+		if err := checkReadableText(text, title); err != nil {
+			return "", res.Tier, err
+		}
+		return text, res.Tier, nil
 	}
 
 	// For non-HTML content, read as-is
 	return string(res.Body), res.Tier, nil
 }
 
-// htmlToText converts HTML content to clean plain text
-func htmlToText(r io.Reader) (string, error) {
+// errNoReadableText is an HTML page that converted to no text, or only to the
+// "# <title>" line htmlToText writes: a JavaScript shell, most often. Sending
+// it to the model would pay for a call that reads nothing.
+var errNoReadableText = errors.New("the page has no readable text; a page that builds its content with JavaScript needs a browser tool")
+
+// checkReadableText refuses text from htmlToText that is empty, whitespace
+// only, or only the "# <title>" line it writes for title. The error keeps the
+// title for diagnosis.
+func checkReadableText(text, title string) error {
+	text = strings.TrimSpace(text)
+	if text != "" && (title == "" || text != "# "+title) {
+		return nil
+	}
+	if title != "" {
+		return fmt.Errorf("%w (title: %q)", errNoReadableText, title)
+	}
+	return errNoReadableText
+}
+
+// htmlToText converts HTML content to clean plain text. It also returns the
+// title it wrote as the first line, on one line, or "" when there was none.
+func htmlToText(r io.Reader) (text, title string, err error) {
 	doc, err := goquery.NewDocumentFromReader(r)
 	if err != nil {
-		return "", fmt.Errorf("failed to parse HTML: %w", err)
+		return "", "", fmt.Errorf("failed to parse HTML: %w", err)
 	}
 
 	// Remove script, style, and other non-content elements
@@ -549,11 +578,12 @@ func htmlToText(r io.Reader) (string, error) {
 	var buf strings.Builder
 
 	// Try to get the page title
-	if title := doc.Find("title").First().Text(); title != "" {
+	if title = strings.Join(strings.Fields(doc.Find("title").First().Text()), " "); title != "" {
 		buf.WriteString("# ")
-		buf.WriteString(strings.TrimSpace(title))
+		buf.WriteString(title)
 		buf.WriteString("\n\n")
 	}
+	titleLen := buf.Len()
 
 	// Process main content (prefer article/main, fall back to body)
 	var mainContent *goquery.Selection
@@ -607,18 +637,18 @@ func htmlToText(r io.Reader) (string, error) {
 		}
 	})
 
+	if buf.Len() == titleLen {
+		// Fallback: no element above held text, so get all text from body.
+		buf.WriteString(strings.TrimSpace(doc.Find("body").Text()))
+	}
+
 	result := buf.String()
 
 	// Clean up excessive whitespace
 	result = strings.ReplaceAll(result, "\n\n\n", "\n\n")
 	result = strings.TrimSpace(result)
 
-	if result == "" {
-		// Fallback: just get all text from body
-		result = strings.TrimSpace(doc.Find("body").Text())
-	}
-
-	return result, nil
+	return result, title, nil
 }
 
 // Reasons a directory run skips a file, as counted in the result's skipped.
@@ -1145,6 +1175,8 @@ func extractRelevantHelp(result ExtractRelevantResult) []string {
 	}
 	var help []string
 	switch {
+	case errors.Is(result.cause, errNoReadableText):
+		help = []string{"Open the page with a browser tool: it has no text without running JavaScript, which llm-extract does not do", usage}
 	case result.Error != "":
 		help = []string{"Fix the cause named in the error, then run the command again", usage}
 	case len(result.ExtractedParts) == 0:
