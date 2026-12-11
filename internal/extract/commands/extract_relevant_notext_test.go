@@ -108,3 +108,96 @@ func TestCheckReadableTextBothWays(t *testing.T) {
 		}
 	}
 }
+
+// serveBody serves body under contentType, for a URL read of a non-HTML page.
+func serveBody(t *testing.T, contentType string, body []byte) string {
+	t.Helper()
+	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(page.Close)
+	return page.URL
+}
+
+// Defends against paying a model to read bytes that are not text: a PDF, an
+// image or a text/plain body that is not valid UTF-8 was read "as-is" and
+// sent to the model. It must be an error naming the content type, with no
+// model call and the tier still set.
+func TestExtractRelevantURLWithNonTextBodyIsAnError(t *testing.T) {
+	bodies := []struct {
+		contentType string
+		body        []byte
+	}{
+		{"application/pdf", []byte("%PDF-1.7\n%\xe2\xe3\xcf\xd3\nreadable words inside")},
+		{"image/png", []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")},
+		{"text/plain; charset=utf-8", []byte("half a rune \xff\xfe here")},
+	}
+	for _, b := range bodies {
+		t.Run(b.contentType, func(t *testing.T) {
+			url := serveBody(t, b.contentType, b.body)
+			rec := newMapRecorder(t, func(string) (string, int) { return "a part", http.StatusOK })
+
+			code, out, _ := runCLI(t, "extract-relevant", "--path", url, "--context", "c", "--json")
+			if code != 1 {
+				t.Errorf("exit %d, want 1:\n%s", code, out)
+			}
+			got := decodeExtractResult(t, out)
+			if !strings.Contains(got.Error, "not text") || !strings.Contains(got.Error, fmt.Sprintf("%q", b.contentType)) {
+				t.Errorf("error = %q, want it to say not text and name %q", got.Error, b.contentType)
+			}
+			if got.Tier == "" {
+				t.Error("the read succeeded but the tier field is empty")
+			}
+			if n := rec.calls.Load(); n != 0 {
+				t.Errorf("%d model calls for a %s body", n, b.contentType)
+			}
+		})
+	}
+}
+
+// Defends against an empty text body reading as success: a zero-byte
+// text/plain, JSON or Markdown page was reported as a successful read, and a
+// whitespace-only one was sent to the model. Both must be the no-text error,
+// naming the content type, with no model call; a body with text still reaches
+// the model.
+func TestExtractRelevantURLWithEmptyTextBodyIsAnError(t *testing.T) {
+	for _, ct := range []string{"text/plain", "application/json", "text/markdown"} {
+		for _, body := range []string{"", " \n\t\r\n "} {
+			t.Run(fmt.Sprintf("%s %q", ct, body), func(t *testing.T) {
+				url := serveBody(t, ct, []byte(body))
+				rec := newMapRecorder(t, func(string) (string, int) { return "a part", http.StatusOK })
+
+				code, out, _ := runCLI(t, "extract-relevant", "--path", url, "--context", "c", "--json")
+				if code != 1 {
+					t.Errorf("exit %d, want 1:\n%s", code, out)
+				}
+				got := decodeExtractResult(t, out)
+				if !strings.Contains(got.Error, "no readable text") || !strings.Contains(got.Error, fmt.Sprintf("%q", ct)) {
+					t.Errorf("error = %q, want the no-text reason and %q", got.Error, ct)
+				}
+				if got.Tier == "" {
+					t.Error("the read succeeded but the tier field is empty")
+				}
+				if n := rec.calls.Load(); n != 0 {
+					t.Errorf("%d model calls for an empty %s body", n, ct)
+				}
+			})
+		}
+		t.Run(ct+" with text", func(t *testing.T) {
+			url := serveBody(t, ct, []byte(`{"install": "brew install llm-extract"}`))
+			rec := newMapRecorder(t, func(string) (string, int) { return "a part", http.StatusOK })
+
+			code, out, _ := runCLI(t, "extract-relevant", "--path", url, "--context", "c", "--json")
+			if code != 0 {
+				t.Errorf("exit %d, want 0:\n%s", code, out)
+			}
+			if got := decodeExtractResult(t, out); got.Error != "" {
+				t.Errorf("error = %q for a body with text", got.Error)
+			}
+			if n := rec.calls.Load(); n == 0 {
+				t.Errorf("no model call for a %s body with text", ct)
+			}
+		})
+	}
+}
