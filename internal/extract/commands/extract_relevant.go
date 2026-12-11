@@ -540,9 +540,20 @@ func fetchURL(ctx context.Context, url string, timeout int, via string) (string,
 		return text, res.Tier, nil
 	}
 
-	// For non-HTML content, read as-is
+	// Any other body is read as-is, but only when it is text, and has some:
+	// fetch's own test for a non-text body, refused here instead of blanked.
+	if !isTextBody(res.ContentType, res.Body) {
+		return "", res.Tier, fmt.Errorf("%w: content type %q", errNotTextBody, res.ContentType)
+	}
+	if len(bytes.TrimSpace(res.Body)) == 0 {
+		return "", res.Tier, fmt.Errorf("%w (content type: %q)", errNoReadableText, res.ContentType)
+	}
 	return string(res.Body), res.Tier, nil
 }
+
+// errNotTextBody is a non-HTML body that is not a text type or not valid
+// UTF-8: a PDF or an image, most often. The model cannot read its bytes.
+var errNotTextBody = errors.New("the body is not text")
 
 // errNoReadableText is an HTML page that converted to no text, or only to the
 // "# <title>" line htmlToText writes: a JavaScript shell, most often. Sending
