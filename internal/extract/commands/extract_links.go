@@ -142,10 +142,18 @@ type ExtractLinksResult struct {
 	Help []string `json:"help,omitempty"`
 
 	countBoundCut bool
+	// jsShell is a zero-link page read by a tier that does not run JavaScript
+	// and that looks like a JavaScript shell; see isJavaScriptShell.
+	jsShell bool
 }
 
 // noLinksMessage is the explicit zero-result message.
 const noLinksMessage = "no links found"
+
+// noLinksJSShellMessage replaces noLinksMessage for a JavaScript shell: the
+// run did succeed, but "no links found" would read as a fact about the page
+// rather than about what a plain fetch could see.
+const noLinksJSShellMessage = "no links found; the page may build its links with JavaScript, which this fetch does not run"
 
 // maxRankedLinks is the default --max-links count bound. maxLinksPromptBytes
 // is the hard byte bound on what --context ranking sends the model.
@@ -261,7 +269,7 @@ func runExtractLinks(cmd *cobra.Command, args []string) error {
 	// Rebuilding it with errors.New(result.Error) dropped the marker and
 	// exited 1, telling an agent a retry might fix a broken key configuration.
 	var cause error
-	links, tier, err := fetchAndExtractLinks(cmd.Context(), extractLinksURL, extractLinksTimeout, resolvedVia)
+	links, tier, shell, err := fetchAndExtractLinks(cmd.Context(), extractLinksURL, extractLinksTimeout, resolvedVia)
 	result.Tier = string(tier)
 	if err != nil {
 		cause = err
@@ -289,6 +297,12 @@ func runExtractLinks(cmd *cobra.Command, args []string) error {
 		result.Total = &total
 		if total == 0 {
 			result.Message = noLinksMessage
+			// The flaresolverr tier already rendered the page in a browser, so
+			// suggesting one there would mislead.
+			if shell && tier != fetch.TierFlareSolverr {
+				result.jsShell = true
+				result.Message = noLinksJSShellMessage
+			}
 		}
 	}
 	result.Model, result.BytesSent = modelUse(llmapi.GetAPIConfig().Model)
@@ -327,6 +341,10 @@ func extractLinksHelp(result ExtractLinksResult, cause error) []string {
 		help = []string{"The page is larger than the size cap; raise FETCH_MAX_BYTES if the whole page is wanted, then run the command again", usage}
 	case result.Error != "":
 		help = []string{"Check the URL is reachable, or raise --timeout, then run the command again", usage}
+	// The generic step would send the agent to extract-relevant, which refuses
+	// a page with no readable text.
+	case len(result.Links) == 0 && result.jsShell:
+		help = []string{"The page may build its links with JavaScript; set FETCH_FLARESOLVERR_URL to a FlareSolverr endpoint, then run: llm-extract extract-links --url " + pathArg("url") + " --via flaresolverr"}
 	case len(result.Links) == 0:
 		help = []string{"Read the page text instead: llm-extract extract-relevant --path " + pathArg("url") + " --context '<what you need>'"}
 	default:
@@ -396,14 +414,30 @@ func failedRankingTruncation(found, maxLinks int) string {
 }
 
 // fetchAndExtractLinks fetches a URL and extracts all links with ranking. The
-// request runs under ctx, so a cancelled run stops every fetch tier.
-func fetchAndExtractLinks(ctx context.Context, targetURL string, timeout int, via string) ([]LinkInfo, fetch.Tier, error) {
+// request runs under ctx, so a cancelled run stops every fetch tier. shell
+// reports a page with no links that looks like a JavaScript shell.
+func fetchAndExtractLinks(ctx context.Context, targetURL string, timeout int, via string) (links []LinkInfo, tier fetch.Tier, shell bool, err error) {
 	res, err := fetchCommandPage(ctx, targetURL, timeout, "llm-extract/1.0 (extract-links)", via)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
-	links, err := extractLinksFromHTML(bytes.NewReader(res.Body), targetURL)
-	return links, res.Tier, err
+	links, err = extractLinksFromHTML(bytes.NewReader(res.Body), targetURL)
+	if err == nil && len(links) == 0 {
+		shell = isJavaScriptShell(res.Body)
+	}
+	return links, res.Tier, shell, err
+}
+
+// isJavaScriptShell reports whether body has <script> elements and no
+// readable text: htmlToText gives nothing, or only its "# <title>" line, the
+// same test extract-relevant refuses a page by.
+func isJavaScriptShell(body []byte) bool {
+	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(body))
+	if err != nil || doc.Find("script").Length() == 0 {
+		return false
+	}
+	text, title, err := htmlToText(bytes.NewReader(body))
+	return err == nil && checkReadableText(text, title) != nil
 }
 
 // extractLinksFromHTML parses HTML and extracts links with context and scoring

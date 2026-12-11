@@ -1294,3 +1294,94 @@ func TestExtractLinksMaxLinksHelpOmitsCountRaiseForByteOnlyCut(t *testing.T) {
 		t.Errorf("byte-only cut suggests an ineffective count raise: %v", help)
 	}
 }
+
+// Defends Epic 35 T1: a zero-link JavaScript shell read by a plain fetch was
+// reported as "no links found" with a step sending the agent to
+// extract-relevant, which refuses such a page with exit 1. The shell must say
+// it may build its links with JavaScript and name --via flaresolverr, still
+// exit 0 with total 0; a text page with no links and a page with links must
+// keep their message and step unchanged.
+func TestExtractLinksJavaScriptShellSuggestsFlareSolverr(t *testing.T) {
+	t.Setenv("FETCH_PROXY_URL", "")
+	t.Setenv("FETCH_FLARESOLVERR_URL", "")
+	cases := []struct {
+		name     string
+		body     string
+		total    int
+		wantMsg  string
+		wantHelp string
+		noHelp   string
+	}{
+		{
+			name:     "javascript shell",
+			body:     `<html><head><title>App</title><script src="/app.js"></script></head><body><div id="app"></div><script>render()</script></body></html>`,
+			wantMsg:  noLinksJSShellMessage,
+			wantHelp: "--via flaresolverr",
+			noHelp:   "extract-relevant",
+		},
+		{
+			name:     "text page with no links",
+			body:     `<html><head><title>Plain</title></head><body><p>Nothing to follow here.</p></body></html>`,
+			wantMsg:  noLinksMessage,
+			wantHelp: "Read the page text instead: llm-extract extract-relevant --path <url>",
+			noHelp:   "flaresolverr",
+		},
+		{
+			name:     "text page with a script and no links",
+			body:     `<html><head><title>Plain</title><script>track()</script></head><body><p>Nothing to follow here.</p></body></html>`,
+			wantMsg:  noLinksMessage,
+			wantHelp: "Read the page text instead: llm-extract extract-relevant --path <url>",
+			noHelp:   "flaresolverr",
+		},
+		{
+			name:     "empty page with no script",
+			body:     `<html><head><title>Blank</title></head><body><div id="app"></div></body></html>`,
+			wantMsg:  noLinksMessage,
+			wantHelp: "Read the page text instead: llm-extract extract-relevant --path <url>",
+			noHelp:   "flaresolverr",
+		},
+		{
+			name:     "page with links",
+			body:     `<html><head><title>Docs</title><script>track()</script></head><body><h1><a href="/top">Top</a></h1></body></html>`,
+			total:    1,
+			wantHelp: "Read the top link: llm-extract extract-relevant --path <links[0].href>",
+			noHelp:   "flaresolverr",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := helpPageServer(t, tc.body)
+			withAXI(t)
+			cmd := newExtractLinksCmd()
+			buf := new(bytes.Buffer)
+			cmd.SetOut(buf)
+			cmd.SetErr(new(bytes.Buffer))
+			cmd.SetArgs([]string{"--url", srv.URL})
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("exit is not 0: %v\n%s", err, buf.String())
+			}
+			doc, err := goaxi.Decode(strings.NewReader(buf.String()))
+			if err != nil {
+				t.Fatalf("not TOON: %v\n%s", err, buf.String())
+			}
+			m := doc.(map[string]any)
+			if got := fmt.Sprint(m["total"]); got != fmt.Sprint(tc.total) {
+				t.Errorf("total = %s, want %d\n%s", got, tc.total, buf.String())
+			}
+			if got, _ := m["message"].(string); got != tc.wantMsg {
+				t.Errorf("message = %q, want %q", got, tc.wantMsg)
+			}
+			h, _ := m["help"].([]any)
+			if len(h) != 1 {
+				t.Fatalf("help = %v, want one step", h)
+			}
+			step := h[0].(string)
+			if !strings.Contains(step, tc.wantHelp) || strings.Contains(step, tc.noHelp) {
+				t.Errorf("help step = %q, want %q and no %q", step, tc.wantHelp, tc.noHelp)
+			}
+			if tc.wantMsg == noLinksJSShellMessage && !strings.Contains(step, "FETCH_FLARESOLVERR_URL") {
+				t.Errorf("shell help step does not name FETCH_FLARESOLVERR_URL: %q", step)
+			}
+		})
+	}
+}
