@@ -1334,6 +1334,13 @@ func TestExtractLinksJavaScriptShellSuggestsFlareSolverr(t *testing.T) {
 			noHelp:   "flaresolverr",
 		},
 		{
+			name:     "empty page with no script",
+			body:     `<html><head><title>Blank</title></head><body><div id="app"></div></body></html>`,
+			wantMsg:  noLinksMessage,
+			wantHelp: "Read the page text instead: llm-extract extract-relevant --path <url>",
+			noHelp:   "flaresolverr",
+		},
+		{
 			name:     "page with links",
 			body:     `<html><head><title>Docs</title><script>track()</script></head><body><h1><a href="/top">Top</a></h1></body></html>`,
 			total:    1,
