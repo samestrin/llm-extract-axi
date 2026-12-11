@@ -1385,3 +1385,129 @@ func TestExtractLinksJavaScriptShellSuggestsFlareSolverr(t *testing.T) {
 		})
 	}
 }
+
+// jsShellPage is a zero-link JavaScript shell: scripts and no readable text.
+const jsShellPage = `<html><head><title>App</title><script src="/app.js"></script></head><body><div id="app"></div><script>render()</script></body></html>`
+
+// jsShellForm is one output form of extract-links: its flags, how to decode
+// the payload, and the key the message is carried under.
+type jsShellForm struct {
+	name    string
+	args    []string
+	asJSON  bool
+	plain   bool
+	msgKey  string
+	wantHlp bool
+}
+
+var jsShellForms = []jsShellForm{
+	{name: "toon", msgKey: "message", wantHlp: true},
+	{name: "toon-min", args: []string{"--min"}, msgKey: "msg", wantHlp: true},
+	{name: "json", args: []string{"--json"}, asJSON: true, msgKey: "message"},
+	{name: "json-min", args: []string{"--json", "--min"}, asJSON: true, msgKey: "msg"},
+	{name: "plain", args: []string{"--plain"}, plain: true},
+}
+
+// Defends Epic 35 T2: the JavaScript-shell message reaches every output form
+// -- TOON, --json, --plain, and --min as msg -- while the --via flaresolverr
+// help[] step appears under --axi only. --json must never carry help[]
+// (extract_links.go:141), so a form that dropped the message or leaked the
+// step would pass T1's TOON-only test unnoticed.
+func TestExtractLinksJavaScriptShellEveryOutputForm(t *testing.T) {
+	t.Setenv("FETCH_PROXY_URL", "")
+	t.Setenv("FETCH_FLARESOLVERR_URL", "")
+	srv := helpPageServer(t, jsShellPage)
+	for _, f := range jsShellForms {
+		t.Run(f.name, func(t *testing.T) {
+			args := append([]string{"extract-links", "--url", srv.URL}, f.args...)
+			code, out, errOut := runCLI(t, args...)
+			if code != 0 {
+				t.Fatalf("exit %d, want 0: out=%s err=%s", code, out, errOut)
+			}
+			if f.plain {
+				if !strings.Contains(out, "Total Links: 0\n") || !strings.Contains(out, noLinksJSShellMessage+"\n") {
+					t.Errorf("--plain lacks total 0 or the shell message:\n%s", out)
+				}
+				if strings.Contains(out, "--via flaresolverr") || strings.Contains(out, "help") {
+					t.Errorf("--plain carries a help step:\n%s", out)
+				}
+				return
+			}
+			doc := schemaDoc(t, out, f.asJSON)
+			if got, _ := doc[f.msgKey].(string); got != noLinksJSShellMessage {
+				t.Errorf("%s = %q, want %q\n%s", f.msgKey, got, noLinksJSShellMessage, out)
+			}
+			h, hasHelp := doc["help"].([]any)
+			if !f.wantHlp {
+				if _, ok := doc["help"]; ok {
+					t.Errorf("--json carries help[]: %s", out)
+				}
+				return
+			}
+			if !hasHelp || len(h) != 1 {
+				t.Fatalf("help = %v, want one step\n%s", doc["help"], out)
+			}
+			if step, _ := h[0].(string); !strings.Contains(step, "--via flaresolverr") || !strings.Contains(step, "FETCH_FLARESOLVERR_URL") {
+				t.Errorf("help step does not name --via flaresolverr and FETCH_FLARESOLVERR_URL: %q", step)
+			}
+		})
+	}
+}
+
+// Defends Epic 35 T2: a page the flaresolverr tier already rendered in a
+// browser and that still has no links must keep the plain "no links found"
+// in every form, with no step suggesting --via flaresolverr: telling the
+// agent the page needs a browser, after a browser read it, would mislead.
+// Covers both the forced tier and the auto ladder falling through to it.
+func TestExtractLinksFlareSolverrReadKeepsPlainNoLinks(t *testing.T) {
+	t.Setenv("FETCH_PROXY_URL", "")
+	blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("blocked"))
+	}))
+	t.Cleanup(blocked.Close)
+	for _, route := range []struct {
+		name string
+		args []string
+	}{
+		{name: "forced", args: []string{"--via", "flaresolverr"}},
+		{name: "auto", args: nil},
+	} {
+		for _, f := range jsShellForms {
+			t.Run(route.name+"/"+f.name, func(t *testing.T) {
+				flareHit := false
+				flare := flareJSONStub(t, &flareHit, jsShellPage)
+				t.Cleanup(flare.Close)
+				t.Setenv("FETCH_FLARESOLVERR_URL", flare.URL)
+				args := append([]string{"extract-links", "--url", blocked.URL}, route.args...)
+				args = append(args, f.args...)
+				code, out, errOut := runCLI(t, args...)
+				if code != 0 {
+					t.Fatalf("exit %d, want 0: out=%s err=%s", code, out, errOut)
+				}
+				if !flareHit {
+					t.Fatalf("the FlareSolverr fake was not hit:\n%s", out)
+				}
+				if strings.Contains(out, "JavaScript") || strings.Contains(out, "--via flaresolverr") || strings.Contains(out, "FETCH_FLARESOLVERR_URL") {
+					t.Errorf("a FlareSolverr read still suggests a browser:\n%s", out)
+				}
+				if f.plain {
+					if !strings.Contains(out, "Total Links: 0\n"+noLinksMessage+"\n") {
+						t.Errorf("--plain lacks the plain no-links line:\n%s", out)
+					}
+					return
+				}
+				doc := schemaDoc(t, out, f.asJSON)
+				if got := doc["tier"]; got != "flaresolverr" {
+					t.Errorf("tier = %v, want flaresolverr\n%s", got, out)
+				}
+				if got, _ := doc[f.msgKey].(string); got != noLinksMessage {
+					t.Errorf("%s = %q, want %q\n%s", f.msgKey, got, noLinksMessage, out)
+				}
+				if _, ok := doc["help"]; ok != f.wantHlp {
+					t.Errorf("help present = %v, want %v\n%s", ok, f.wantHlp, out)
+				}
+			})
+		}
+	}
+}
