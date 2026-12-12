@@ -106,6 +106,24 @@ func TestArticleMetadataRestoresParagraphs(t *testing.T) {
 	}
 }
 
+// Defends the glue points restoreParagraphs must not miss or misplace: a
+// run of stops ("?!", "...") splits after the last one, and a straight
+// quote after a stop closes the sentence only when a quote is open;
+// otherwise it opens the next paragraph.
+func TestRestoreParagraphsRunsAndStraightQuotes(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{`Really?!Then he left.`, "Really?!\n\nThen he left."},
+		{`He trailed off...Then he left.`, "He trailed off...\n\nThen he left."},
+		{`The meadow grew."Divers counted twice."`, "The meadow grew.\n\n\"Divers counted twice.\""},
+		{`She said "stop."Then he left.`, "She said \"stop.\"\n\nThen he left."},
+		{`In the U.S.Senate.`, `In the U.S.Senate.`},
+	} {
+		if got := restoreParagraphs(c.in); got != c.want {
+			t.Errorf("restoreParagraphs(%q) =\n%q\nwant\n%q", c.in, got, c.want)
+		}
+	}
+}
+
 func ptr(b bool) *bool { return &b }
 
 func deref(b *bool) any {

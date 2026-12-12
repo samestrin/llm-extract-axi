@@ -172,33 +172,48 @@ func str(v any) string {
 }
 
 // restoreParagraphs splits a one-line body where paragraphs were glued
-// together with no space: a sentence end (. ! or ?, after a lowercase letter
-// or a digit, with any closing quotes or bracket) directly followed by a
-// capital letter or an opening quote. A real sentence break has a space, and
-// "U.S." or "3.5" never match, so only the glue points split.
+// together with no space: a sentence end (a run of . ! or ?, after a
+// lowercase letter or a digit, with any closing quotes or bracket) directly
+// followed by a capital letter or an opening quote. A real sentence break has
+// a space, and "U.S." or "3.5" never match, so only the glue points split. A
+// straight quote closes the sentence only while one is open (an odd count
+// so far); otherwise it opens the next paragraph.
 func restoreParagraphs(s string) string {
 	rs := []rune(s)
 	var b strings.Builder
+	open := false
 	for i := 0; i < len(rs); i++ {
 		b.WriteRune(rs[i])
+		if rs[i] == '"' {
+			open = !open
+		}
 		if !strings.ContainsRune(".!?", rs[i]) || i == 0 {
 			continue
 		}
-		prev := rs[i-1]
-		if !unicode.IsLower(prev) && !unicode.IsDigit(prev) {
+		k := i - 1
+		for k > 0 && strings.ContainsRune(".!?", rs[k]) {
+			k--
+		}
+		if !unicode.IsLower(rs[k]) && !unicode.IsDigit(rs[k]) {
 			continue
 		}
 		j := i + 1
+		closed := open
 		for j < len(rs) && strings.ContainsRune("”\"’)", rs[j]) {
+			if rs[j] == '"' {
+				if !closed {
+					break
+				}
+				closed = false
+			}
 			j++
 		}
 		if j >= len(rs) || (!unicode.IsUpper(rs[j]) && !strings.ContainsRune("“\"‘", rs[j])) {
 			continue
 		}
-		// A straight quote right after the stop closes this sentence; one
-		// that opens the next paragraph follows only when no closer came.
 		b.WriteString(string(rs[i+1 : j]))
 		b.WriteString("\n\n")
+		open = closed
 		i = j - 1
 	}
 	return b.String()

@@ -101,6 +101,9 @@ func TestBuildMapsArguments(t *testing.T) {
 			[]string{"extract-relevant", "--path", "./f.md", "--context", "x", "--max-chunks", "16"}},
 		{"fetch", `{"url":"http://x","max_bytes":33554432}`,
 			[]string{"fetch", "--max-bytes", "33554432", "--", "http://x"}},
+		// metadata_body asks --format article for the JSON-LD body.
+		{"fetch", `{"url":"http://x","format":"article","metadata_body":true}`,
+			[]string{"fetch", "--format", "article", "--metadata-body", "--", "http://x"}},
 	}
 	for _, c := range cases {
 		var a args

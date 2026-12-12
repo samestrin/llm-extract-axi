@@ -178,3 +178,28 @@ func TestFetchArticleFlagsAndScope(t *testing.T) {
 		t.Errorf("help[] does not point at plain fetch:\n%s", out)
 	}
 }
+
+// Defends the --fields names this format adds: under --format article they
+// select like any field, and under --format markdown a selection of only
+// them exits 1 with the reason each one is absent.
+func TestFetchArticleFields(t *testing.T) {
+	t.Setenv("FETCH_MAX_RETRIES", "0")
+	p := serveMarkdownPage(t, "text/html", withLD(t, readFixture(t, mdFixture), articleLD("false")))
+	code, stdout, stderr := runCLI(t, "fetch", p.url, "--format", "article", "--json", "--fields", "source,metadata_body_bytes")
+	if code != 0 {
+		t.Fatalf("exit %d; stderr=%q", code, stderr)
+	}
+	d := decodeFetchDoc(t, stdout, true)
+	if d["source"] != "visible" || d["metadata_body_bytes"] == nil || len(d) != 2 {
+		t.Errorf("article --fields gave %v, want only source and metadata_body_bytes", d)
+	}
+	code, doc, out := runDoc(t, "fetch", p.url, "--format", "markdown", "--fields", "source,free")
+	if code != 1 {
+		t.Fatalf("markdown --fields source,free exited %d, want 1:\n%s", code, out)
+	}
+	for _, why := range []string{fetchArticleOnly, fetchArticleMeta} {
+		if !strings.Contains(fmt.Sprint(doc), why) {
+			t.Errorf("error does not say %q:\n%s", why, out)
+		}
+	}
+}
