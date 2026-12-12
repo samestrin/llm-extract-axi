@@ -22,16 +22,25 @@ import (
 )
 
 // formatRaw is the body as received; formatMarkdown is the main content of
-// an HTML page as Markdown. llm-tools also offers text for HTML; that is
-// rejected rather than ignored, so a caller never gets raw HTML when it asked
-// for text.
+// an HTML page as Markdown; formatArticle is that Markdown plus what the
+// page's schema.org JSON-LD says about the article. llm-tools also offers
+// text for HTML; that is rejected rather than ignored, so a caller never gets
+// raw HTML when it asked for text.
 const (
 	formatRaw      = "raw"
 	formatMarkdown = "markdown"
+	formatArticle  = "article"
 )
 
-// errNotHTML is a --format markdown fetch whose page is not HTML. The page
-// was fetched, so it is a run error (exit 1), not a usage error.
+// The source values of an article result: the visible main content, or the
+// JSON-LD articleBody that --metadata-body asks for.
+const (
+	sourceVisible  = "visible"
+	sourceMetadata = "metadata"
+)
+
+// errNotHTML is a --format markdown or article fetch whose page is not HTML.
+// The page was fetched, so it is a run error (exit 1), not a usage error.
 var errNotHTML = errors.New("not an HTML page")
 
 // defaultHead is how many body bytes fetch prints unless --head or --full
@@ -50,6 +59,8 @@ var (
 	fetchFull      bool
 	fetchFields    string
 
+	fetchMetadataBody bool
+
 	// fetchVia and the four tier flags port the llm-tools fetch ladder.
 	fetchVia                 string
 	fetchNoFallback          bool
@@ -62,7 +73,7 @@ var (
 // fetchFieldNames are the envelope fields --fields selects from, in envelope
 // order. Every field FetchResult can carry is selectable, including the
 // conditional output and the TOON-only help.
-var fetchFieldNames = []string{"url", "final_url", "status", "tier", "format", "content_type", "bytes", "source_bytes", "truncated", "title", "byline", "output", "body", "help"}
+var fetchFieldNames = []string{"url", "final_url", "status", "tier", "format", "content_type", "bytes", "source_bytes", "truncated", "title", "byline", "source", "free", "published", "metadata_body_bytes", "output", "body", "help"}
 
 // parseFetchFields turns the --fields value into a set, or nil for an empty
 // spec (the whole envelope). An unknown name is a usage error that lists the
@@ -125,6 +136,12 @@ func selectFetchFields(out FetchResult, set map[string]bool) (map[string]any, er
 // are relative to the Markdown; SourceBytes is the size of the fetched HTML,
 // and Title and Byline come from the page. The three are pointers so a raw
 // result leaves them out while a markdown result prints an empty title.
+//
+// Under --format article Title and Byline prefer the JSON-LD headline and
+// authors. Source says which text Body holds. Free (isAccessibleForFree),
+// Published and MetadataBodyBytes appear only when the page's JSON-LD says
+// them; MetadataBodyBytes tells a caller a fuller text exists without
+// printing it.
 type FetchResult struct {
 	URL         string   `json:"url"`
 	FinalURL    string   `json:"final_url,omitempty"`
@@ -137,6 +154,10 @@ type FetchResult struct {
 	Truncated   bool     `json:"truncated"`
 	Title       *string  `json:"title,omitempty"`
 	Byline      *string  `json:"byline,omitempty"`
+	Source      string   `json:"source,omitempty"`
+	Free        *bool    `json:"free,omitempty"`
+	Published   string   `json:"published,omitempty"`
+	MetaBytes   *int     `json:"metadata_body_bytes,omitempty"`
 	Output      string   `json:"output,omitempty"`
 	Body        *string  `json:"body,omitempty"`
 	Help        []string `json:"help,omitempty"`
@@ -173,11 +194,16 @@ never printed: body is empty and truncated is true; save it with --output.
              and --plain prints one line instead of the body:
              Saved <n> bytes [HTTP <status> via <tier>, <format>] -> <file>
              --head and --full cannot be used with --output
-  --format   raw (the default, the body as received) or markdown (the main
-             content of an HTML page as Markdown, made without a model)
+  --format   raw (the default, the body as received), markdown (the main
+             content of an HTML page as Markdown, made without a model) or
+             article (that Markdown plus the page's article metadata)
+  --metadata-body
+             with --format article, use the JSON-LD article text as the
+             body instead of the visible text
   --fields   print only these envelope fields, comma-separated: url,
              final_url, status, tier, format, content_type, bytes,
-             source_bytes, truncated, title, byline, output, body, help.
+             source_bytes, truncated, title, byline, source, free,
+             published, metadata_body_bytes, output, body, help.
              Composes with --json and --output; --plain prints no envelope,
              so --fields with --plain is a usage error. A selection where no
              named field is present in this run is an error naming the
@@ -189,6 +215,15 @@ source_bytes is the fetched HTML's size, and title and byline come from the
 page. A page that is not HTML, or has no main content, exits non-zero with
 the reason and a help[] line naming --format markdown; it is never an empty
 body.
+
+--format article is --format markdown plus what the page's schema.org
+JSON-LD says: title and byline prefer its headline and authors, free is its
+isAccessibleForFree, published its datePublished, and metadata_body_bytes the
+size of its articleBody. The body is still the visible text (source:
+visible); the JSON-LD text is the publisher's own claim and is printed only
+with --metadata-body (source: metadata), falling back to the visible text
+when the page has none. A page with no visible main content is an error, and
+its help[] names --metadata-body when the JSON-LD has the text.
 
 A failed fetch exits non-zero and says why. So does a page that needs a
 browser (a Cloudflare or JavaScript challenge page) when no FlareSolverr
@@ -249,7 +284,8 @@ Examples:
 		RunE: runFetch,
 	}
 	cmd.Flags().StringVar(&fetchOutput, "output", "", "Write the whole body to this file; stdout gets the document without body")
-	cmd.Flags().StringVar(&fetchFormat, "format", formatRaw, "Output format: raw (the body as received) or markdown (the main content of an HTML page)")
+	cmd.Flags().StringVar(&fetchFormat, "format", formatRaw, "Output format: raw (the body as received), markdown (the main content of an HTML page) or article (markdown plus the page's article metadata)")
+	cmd.Flags().BoolVar(&fetchMetadataBody, "metadata-body", false, "With --format article, use the page's JSON-LD article text as the body instead of the visible text")
 	cmd.Flags().IntVar(&fetchTimeout, "timeout", fetch.DefaultTimeout, "Per-attempt timeout in seconds")
 	cmd.Flags().IntVar(&fetchRetries, "retries", fetch.DefaultMaxRetries, "Retries on connection errors and 5xx")
 	cmd.Flags().StringVar(&fetchUserAgent, "user-agent", "", "Override the request User-Agent")
@@ -257,7 +293,7 @@ Examples:
 	cmd.Flags().BoolVar(&fetchJSON, "json", false, "Output as JSON")
 	cmd.Flags().IntVar(&fetchHead, "head", defaultHead, "Print the first N bytes of the body, cut on a character boundary")
 	cmd.Flags().BoolVar(&fetchFull, "full", false, "Print the whole body; cannot be used with --head or --output")
-	cmd.Flags().StringVar(&fetchFields, "fields", "", "Comma-separated envelope fields to print: url,final_url,status,tier,format,content_type,bytes,source_bytes,truncated,title,byline,output,body,help (default all)")
+	cmd.Flags().StringVar(&fetchFields, "fields", "", "Comma-separated envelope fields to print: url,final_url,status,tier,format,content_type,bytes,source_bytes,truncated,title,byline,source,free,published,metadata_body_bytes,output,body,help (default all)")
 	cmd.Flags().StringVar(&fetchVia, "via", fetch.ViaAuto, "Routing: auto, direct, proxy, or flaresolverr")
 	cmd.Flags().BoolVar(&fetchNoFallback, "no-fallback", false, "Direct fetch only (alias for --via direct)")
 	cmd.Flags().StringVar(&fetchProxy, "proxy", "", "Rotating proxy URL (overrides FETCH_PROXY_URL)")
@@ -336,8 +372,13 @@ func runFetch(cmd *cobra.Command, args []string) error {
 	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
 		return errInvalidURL
 	}
-	if fetchFormat != formatRaw && fetchFormat != formatMarkdown {
-		return output.UsageError(fmt.Errorf("unsupported --format %q: use %q or %q", fetchFormat, formatRaw, formatMarkdown))
+	if fetchFormat != formatRaw && fetchFormat != formatMarkdown && fetchFormat != formatArticle {
+		return output.UsageError(fmt.Errorf("unsupported --format %q: use %q, %q or %q", fetchFormat, formatRaw, formatMarkdown, formatArticle))
+	}
+	// Without article there is no metadata body, so the flag would be
+	// silently ignored.
+	if fetchMetadataBody && fetchFormat != formatArticle {
+		return output.UsageError(fmt.Errorf("invalid argument \"true\" for \"--metadata-body\" flag: --metadata-body needs --format article"))
 	}
 	// A directory or a path with no parent is refused before the request,
 	// not after it with exit 1.
@@ -400,8 +441,9 @@ func runFetch(cmd *cobra.Command, args []string) error {
 	// From here on body is what the caller asked for: the page as received,
 	// or its Markdown, which every cut, size and --output below is about.
 	body := res.Body
-	if fetchFormat == formatMarkdown {
-		art, md, err := pageMarkdown(res)
+	switch fetchFormat {
+	case formatMarkdown:
+		art, md, err := pageMarkdown(res, fetchFormat)
 		if err != nil {
 			return err
 		}
@@ -409,6 +451,10 @@ func runFetch(cmd *cobra.Command, args []string) error {
 		out.Bytes = len(body)
 		out.SourceBytes = &res.Bytes
 		out.Title, out.Byline = &art.Title, &art.Byline
+	case formatArticle:
+		if err := pageArticle(res, &out, &body); err != nil {
+			return err
+		}
 	}
 	w := cmd.OutOrStdout()
 	if fetchOutput != "" {
@@ -440,7 +486,7 @@ func runFetch(cmd *cobra.Command, args []string) error {
 	}
 
 	text := ""
-	if fetchFormat == formatMarkdown || isTextBody(res.ContentType, body) {
+	if fetchFormat != formatRaw || isTextBody(res.ContentType, body) {
 		text = string(shown)
 		out.Truncated = len(shown) < len(body)
 		if out.Truncated {
@@ -458,7 +504,7 @@ func runFetch(cmd *cobra.Command, args []string) error {
 // content. A page that is not HTML, or has no main content, is a
 // fetchFailure, so its error names the next step; neither is ever an empty
 // body.
-func pageMarkdown(res *fetch.Result) (readable.Article, string, error) {
+func pageMarkdown(res *fetch.Result, format string) (readable.Article, string, error) {
 	ct := res.ContentType
 	if strings.TrimSpace(ct) == "" {
 		// No type sent: the bytes decide, as a browser would.
@@ -469,7 +515,7 @@ func pageMarkdown(res *fetch.Result) (readable.Article, string, error) {
 		if strings.TrimSpace(named) == "" {
 			named = "none sent; the body reads as " + ct
 		}
-		return readable.Article{}, "", &fetchFailure{err: fmt.Errorf("fetch %s: --format markdown needs an HTML page, but the content type is %q: %w", res.URL, named, errNotHTML), status: res.Status}
+		return readable.Article{}, "", &fetchFailure{err: fmt.Errorf("fetch %s: --format %s needs an HTML page, but the content type is %q: %w", res.URL, format, named, errNotHTML), status: res.Status, format: format}
 	}
 	pageURL := res.FinalURL
 	if pageURL == "" {
@@ -478,7 +524,7 @@ func pageMarkdown(res *fetch.Result) (readable.Article, string, error) {
 	base, _ := url.Parse(pageURL)
 	art, err := readable.Extract(bytes.NewReader(res.Body), base)
 	if errors.Is(err, readable.ErrNoMainContent) {
-		return readable.Article{}, "", &fetchFailure{err: fmt.Errorf("fetch %s: %w", res.URL, err), status: res.Status}
+		return readable.Article{}, "", &fetchFailure{err: fmt.Errorf("fetch %s: %w", res.URL, err), status: res.Status, format: format}
 	}
 	if err != nil {
 		return readable.Article{}, "", fmt.Errorf("fetch %s: %w", res.URL, err)
@@ -491,9 +537,55 @@ func pageMarkdown(res *fetch.Result) (readable.Article, string, error) {
 	// fallback text reads as main content, but the iframe is removed whole.
 	// An empty Markdown is no main content, never an empty success.
 	if strings.TrimSpace(md) == "" {
-		return readable.Article{}, "", &fetchFailure{err: fmt.Errorf("fetch %s: %w", res.URL, readable.ErrNoMainContent), status: res.Status}
+		return readable.Article{}, "", &fetchFailure{err: fmt.Errorf("fetch %s: %w", res.URL, readable.ErrNoMainContent), status: res.Status, format: format}
 	}
 	return art, md, nil
+}
+
+// pageArticle fills an article result: the visible Markdown as the body (or
+// the JSON-LD articleBody under --metadata-body), with the page's article
+// metadata in the envelope. No visible main content is an error unless
+// --metadata-body found a body to use; its help[] names --metadata-body when
+// the JSON-LD has one.
+func pageArticle(res *fetch.Result, out *FetchResult, body *[]byte) error {
+	art, md, err := pageMarkdown(res, formatArticle)
+	var noContent error
+	if errors.Is(err, readable.ErrNoMainContent) {
+		noContent, err = err, nil
+	}
+	if err != nil {
+		return err
+	}
+	meta, _ := readable.ArticleMetadata(bytes.NewReader(res.Body))
+	out.Source = sourceVisible
+	text := md
+	if fetchMetadataBody && meta.Body != "" {
+		out.Source, text, noContent = sourceMetadata, meta.Body, nil
+	}
+	if noContent != nil {
+		var f *fetchFailure
+		if errors.As(noContent, &f) {
+			f.metadataBody = meta.Body != ""
+		}
+		return noContent
+	}
+	*body = []byte(text)
+	out.Bytes = len(*body)
+	out.SourceBytes = &res.Bytes
+	title, byline := art.Title, art.Byline
+	if meta.Headline != "" {
+		title = meta.Headline
+	}
+	if len(meta.Authors) > 0 {
+		byline = strings.Join(meta.Authors, ", ")
+	}
+	out.Title, out.Byline = &title, &byline
+	out.Free, out.Published = meta.Free, meta.Published
+	if meta.Body != "" {
+		n := len(meta.Body)
+		out.MetaBytes = &n
+	}
+	return nil
 }
 
 // isHTMLType reports whether contentType names an HTML page.
@@ -553,12 +645,20 @@ var fetchAbsentWhy = map[string]string{
 	"body":   "body is left out when --output <file> saves it",
 	"help":   "help appears only when the body is cut or not text, and never under --json",
 	// One line for the three; errEmptyFetchSelection says it once.
-	"source_bytes": fetchMarkdownOnly,
-	"title":        fetchMarkdownOnly,
-	"byline":       fetchMarkdownOnly,
+	"source_bytes":        fetchMarkdownOnly,
+	"title":               fetchMarkdownOnly,
+	"byline":              fetchMarkdownOnly,
+	"source":              fetchArticleOnly,
+	"free":                fetchArticleMeta,
+	"published":           fetchArticleMeta,
+	"metadata_body_bytes": fetchArticleMeta,
 }
 
-const fetchMarkdownOnly = "source_bytes, title and byline appear only with --format markdown"
+const (
+	fetchMarkdownOnly = "source_bytes, title and byline appear only with --format markdown or article"
+	fetchArticleOnly  = "source appears only with --format article"
+	fetchArticleMeta  = "free, published and metadata_body_bytes appear only with --format article on a page whose JSON-LD says them"
+)
 
 // errEmptyFetchSelection reports a --fields selection where every named
 // field is absent from this run. An empty document would exit 0 with zero
@@ -633,6 +733,10 @@ func isTextType(contentType string) bool {
 type fetchFailure struct {
 	err    error
 	status int
+	// format is the --format that needed an HTML page with main content;
+	// metadataBody says an article page's JSON-LD has the text instead.
+	format       string
+	metadataBody bool
 }
 
 func (f *fetchFailure) Error() string { return f.err.Error() }
@@ -643,9 +747,11 @@ func (f *fetchFailure) Unwrap() error { return f.err }
 func (f *fetchFailure) nextStep() string {
 	switch {
 	case errors.Is(f.err, errNotHTML):
-		return "Run again without --format markdown to get the body as received"
+		return "Run again without --format " + f.format + " to get the body as received"
+	case errors.Is(f.err, readable.ErrNoMainContent) && f.metadataBody:
+		return "The page's JSON-LD carries the article text; run again with --metadata-body to use it"
 	case errors.Is(f.err, readable.ErrNoMainContent):
-		return "Run again without --format markdown for the whole page; a page that builds its content with JavaScript needs a browser tool"
+		return "Run again without --format " + f.format + " for the whole page; a page that builds its content with JavaScript needs a browser tool"
 	case errors.Is(f.err, fetch.ErrChallenge):
 		return "This page needs a real browser; llm-extract cannot pass a challenge page, so open it with a browser tool"
 	case errors.Is(f.err, fetch.ErrTooLarge):
