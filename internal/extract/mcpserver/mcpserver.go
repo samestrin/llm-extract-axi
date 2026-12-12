@@ -123,7 +123,7 @@ func need(a args, keys ...string) error {
 var tools = []tool{
 	{
 		name:        "fetch",
-		description: "Fetch a URL and return a TOON envelope: url, status, content_type, bytes (the whole body size), tier (which tier served the page: direct, proxy or flaresolverr), truncated, and body (the first 4096 bytes, cut on a character boundary). Use head to set the cut or full for the whole body; output saves the whole body (including a non-text body, which the envelope leaves empty) to a file path and leaves body out; fields selects envelope fields. With format=markdown the body is the main content of an HTML page as Markdown, made without a model: bytes and truncated then describe the Markdown, source_bytes the fetched HTML, and title and byline come from the page; a page that is not HTML or has no main content is an error, never an empty body. A challenge page or failed fetch is an error, not an empty result; a body over the size cap is an error whose help[] step can be followed with max_bytes. Routing: by default a fallback ladder (direct HTTP, then a rotating proxy on IP-level blocks, then FlareSolverr on Cloudflare/JS challenge pages) driven by the via, proxy and flaresolverr arguments and the FETCH_PROXY_URL / FETCH_FLARESOLVERR_URL variables; no_fallback forces a direct-only fetch. Proxy credentials in a proxy URL are never printed; for the FlareSolverr render they are sent to FlareSolverr as separate username and password fields.",
+		description: "Fetch a URL and return a TOON envelope: url, status, content_type, bytes (the whole body size), tier (which tier served the page: direct, proxy or flaresolverr), truncated, and body (the first 4096 bytes, cut on a character boundary). Use head to set the cut or full for the whole body; output saves the whole body (including a non-text body, which the envelope leaves empty) to a file path and leaves body out; fields selects envelope fields. With format=markdown the body is the main content of an HTML page as Markdown, made without a model: bytes and truncated then describe the Markdown, source_bytes the fetched HTML, and title and byline come from the page; a page that is not HTML or has no main content is an error, never an empty body. format=article is markdown plus the page's schema.org JSON-LD: title and byline prefer its headline and authors, free is isAccessibleForFree, published is datePublished, metadata_body_bytes is the size of its articleBody, and source says which text the body holds (visible by default; metadata_body uses the JSON-LD text). A challenge page or failed fetch is an error, not an empty result; a body over the size cap is an error whose help[] step can be followed with max_bytes. Routing: by default a fallback ladder (direct HTTP, then a rotating proxy on IP-level blocks, then FlareSolverr on Cloudflare/JS challenge pages) driven by the via, proxy and flaresolverr arguments and the FETCH_PROXY_URL / FETCH_FLARESOLVERR_URL variables; no_fallback forces a direct-only fetch. Proxy credentials in a proxy URL are never printed; for the FlareSolverr render they are sent to FlareSolverr as separate username and password fields.",
 		schema: schema([]string{"url"}, map[string]any{
 			"url":                   prop("string", "URL to fetch"),
 			"timeout":               prop("integer", "Per-attempt timeout in seconds"),
@@ -133,7 +133,8 @@ var tools = []tool{
 			"full":                  prop("boolean", "Return the whole body; not together with head or output"),
 			"output":                prop("string", "Save the whole body to this file path (absolute, or relative to the server's working directory); the envelope then leaves body out; not together with head or full"),
 			"fields":                prop("string", "Comma-separated envelope fields to return, e.g. bytes,truncated,output"),
-			"format":                prop("string", "raw (the body as received, the default) or markdown (the main content of an HTML page as Markdown)"),
+			"format":                prop("string", "raw (the body as received, the default), markdown (the main content of an HTML page as Markdown) or article (markdown plus the page's article metadata)"),
+			"metadata_body":         prop("boolean", "With format=article, use the page's JSON-LD article text as the body instead of the visible text"),
 			"max_bytes":             prop("integer", "Maximum response body size in bytes; a larger body is an error (default 16 MiB)"),
 			"via":                   prop("string", "Routing: auto=full fallback ladder (default), or force a single tier (direct/proxy/flaresolverr)"),
 			"no_fallback":           prop("boolean", "Direct fetch only (alias for via=direct)"),
@@ -159,6 +160,7 @@ var tools = []tool{
 			out = a.flagStr(out, "format", "--format")
 			out = a.flagInt(out, "head", "--head")
 			out = a.flagBool(out, "full", "--full")
+			out = a.flagBool(out, "metadata_body", "--metadata-body")
 			out = a.flagStr(out, "output", "--output")
 			out = a.flagStr(out, "fields", "--fields")
 			// Routing passthrough: the CLI validates via and the forced-tier
