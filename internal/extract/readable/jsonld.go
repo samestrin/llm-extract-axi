@@ -192,7 +192,7 @@ func restoreParagraphs(s string) string {
 		for j < len(rs) && strings.ContainsRune("”\"’)", rs[j]) {
 			j++
 		}
-		if j >= len(rs) || !(unicode.IsUpper(rs[j]) || strings.ContainsRune("“\"‘", rs[j])) {
+		if j >= len(rs) || (!unicode.IsUpper(rs[j]) && !strings.ContainsRune("“\"‘", rs[j])) {
 			continue
 		}
 		// A straight quote right after the stop closes this sentence; one
