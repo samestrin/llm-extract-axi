@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	goaxi "github.com/samestrin/go-axi"
 )
 
 // These tests defend the user-facing docs (README.md, docs/output.md and the
@@ -661,5 +663,80 @@ func TestDocsDescribePlainCostDirectoryFailuresAndRunDeadline(t *testing.T) {
 	}
 	if strings.Contains(docs, "three-line summary") {
 		t.Error("docs/output.md still calls the -o --plain summary three lines, but it prints the cost line too")
+	}
+}
+
+// TestDocsSayEmptyBodyIsNotABrowserProblem defends the docs' side of the
+// empty-body refusal: the four surfaces described an empty or whitespace-only
+// text body's refusal through the no-text reason, whose help step says a
+// browser tool — advice that misleads, because the server sent nothing and no
+// browser finds more. The probe first proves the live behaviour: an empty JSON
+// body fails with its own reason and a check-the-URL help step naming
+// `llm-extract fetch`, no browser advice and no model call, while an HTML page
+// with no readable text keeps the browser reason and step, so a docs edit that
+// over-corrects into "no browser anywhere" fails here too. Only then does the
+// test fail on a surface — docs/output.md, the README Limits bullet, the
+// committed SKILL.md, or the setupSkill constant — that still attributes a
+// browser to the empty body or never names the empty body's reason.
+func TestDocsSayEmptyBodyIsNotABrowserProblem(t *testing.T) {
+	rec := newMapRecorder(t, func(string) (string, int) { return "a part", http.StatusOK })
+
+	emptyJSON := serveBody(t, "application/json", []byte(""))
+	code, out, _ := runCLI(t, "extract-relevant", "--path", emptyJSON, "--context", "c", "--json")
+	if code != 1 {
+		t.Fatalf("an empty JSON body exited %d, want 1; the probe, not the docs, is wrong:\n%s", code, out)
+	}
+	if got := decodeExtractResult(t, out); !strings.Contains(got.Error, "returned no content") {
+		t.Fatalf("an empty JSON body failed with %q, want the empty-body reason; the probe, not the docs, is wrong", got.Error)
+	}
+
+	withAXI(t)
+	_, out, _ = runCLI(t, "extract-relevant", "--path", emptyJSON, "--context", "c")
+	toon, err := goaxi.Decode(strings.NewReader(out))
+	if err != nil {
+		t.Fatalf("not TOON: %v\n%s", err, out)
+	}
+	help := fmt.Sprint(toon.(map[string]any)["help"].([]any)...)
+	if strings.Contains(help, "browser") {
+		t.Fatalf("an empty body's help[] still advises a browser (%q); the probe, not the docs, is wrong", help)
+	}
+	if !strings.Contains(help, "llm-extract fetch") {
+		t.Fatalf("an empty body's help[] does not name the raw-response step %q; the probe, not the docs, is wrong: %q", "llm-extract fetch", help)
+	}
+	if n := rec.calls.Load(); n != 0 {
+		t.Fatalf("%d model calls for an empty body; the probe, not the docs, is wrong", n)
+	}
+
+	// Counter-probe: the HTML case keeps its browser advice, so the docs may
+	// still say so and the test does not pass an over-correction.
+	shell := serveBody(t, "text/html; charset=utf-8", []byte(`<html><head><title>App</title><script src="/app.js"></script></head><body><div id=root></div></body></html>`))
+	_, out, _ = runCLI(t, "extract-relevant", "--path", shell, "--context", "c")
+	toon, err = goaxi.Decode(strings.NewReader(out))
+	if err != nil {
+		t.Fatalf("not TOON: %v\n%s", err, out)
+	}
+	if help := fmt.Sprint(toon.(map[string]any)["help"].([]any)...); !strings.Contains(help, "browser tool") {
+		t.Fatalf("a no-readable-text page's help[] lost its browser step (%q); the probe, not the docs, is wrong", help)
+	}
+
+	surfaces := map[string]string{
+		"docs/output.md": readRepoFile(t, "docs/output.md"),
+		"README.md":      readRepoFile(t, "README.md"),
+		"integrations/claude-code/skill/SKILL.md": readRepoFile(t, "integrations/claude-code/skill/SKILL.md"),
+		"setupSkill": setupSkill,
+	}
+	stale := map[string]string{
+		"docs/output.md": "an empty or whitespace-only text body fails with the no-text reason",
+		"README.md":      "and the no-text error's `help[]` step names a browser tool",
+		"integrations/claude-code/skill/SKILL.md": "and the no-text error's `help` line names a browser tool",
+		"setupSkill": "and the no-text error's `help` line names a browser tool",
+	}
+	for name, text := range surfaces {
+		if !strings.Contains(text, "the server returned no content") {
+			t.Errorf("%s never names the empty body's reason %q, so a reader cannot tell it apart from a no-readable-text page", name, "the server returned no content")
+		}
+		if strings.Contains(text, stale[name]) {
+			t.Errorf("%s still describes the empty body's refusal through the no-text reason and its browser step (%q)", name, stale[name])
+		}
 	}
 }
