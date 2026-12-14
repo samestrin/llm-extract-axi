@@ -270,3 +270,91 @@ func TestExtractRelevantEmptyBodyIsNotABrowserProblem(t *testing.T) {
 		})
 	}
 }
+
+// emptyBodyForm is one output form of extract-relevant for the empty-body
+// error: its flags, how to decode it, the key the error sits under, and
+// whether help[] belongs in it.
+type emptyBodyForm struct {
+	name     string
+	args     []string
+	axi      bool
+	asJSON   bool
+	plain    bool
+	errKey   string
+	wantHelp bool
+}
+
+var emptyBodyForms = []emptyBodyForm{
+	{name: "toon", errKey: "error", wantHelp: true},
+	{name: "axi", axi: true, errKey: "error", wantHelp: true},
+	{name: "toon-min", args: []string{"--min"}, errKey: "e", wantHelp: true},
+	{name: "json", args: []string{"--json"}, asJSON: true, errKey: "error"},
+	{name: "json-min", args: []string{"--json", "--min"}, asJSON: true, errKey: "e"},
+	{name: "plain", args: []string{"--plain"}, plain: true},
+}
+
+// Defends Epic 36 T2: the empty-body error reaches every output form. TOON
+// and --min carry it with the check-the-URL help[] step; --json carries it
+// with no help[]; --plain prints it as the ERROR line with no step; and every
+// structured form keeps the tier that served the failed read (plan 33). A
+// form that dropped the message, the tier or the step, or leaked the browser
+// advice back in, would pass T1's --json-and-TOON test unnoticed. --plain
+// carries no tier for any result, so it is checked for the message alone.
+func TestExtractRelevantEmptyBodyEveryOutputForm(t *testing.T) {
+	t.Setenv("FETCH_PROXY_URL", "")
+	t.Setenv("FETCH_FLARESOLVERR_URL", "")
+	bodies := []struct{ contentType, body string }{
+		{"application/json", ""},
+		{"text/plain", " \n\t\r\n "},
+	}
+	for _, b := range bodies {
+		for _, f := range emptyBodyForms {
+			t.Run(b.contentType+"/"+f.name, func(t *testing.T) {
+				url := serveBody(t, b.contentType, []byte(b.body))
+				rec := newMapRecorder(t, func(string) (string, int) { return "a part", http.StatusOK })
+				if f.axi {
+					withAXI(t)
+				}
+				wantErr := fmt.Sprintf("the server returned no content (content type: %q)", b.contentType)
+
+				args := append([]string{"extract-relevant", "--path", url, "--context", "c"}, f.args...)
+				code, out, errOut := runCLI(t, args...)
+				if code != 1 {
+					t.Errorf("exit %d, want 1: out=%s err=%s", code, out, errOut)
+				}
+				if n := rec.calls.Load(); n != 0 {
+					t.Errorf("%d model calls for an empty body", n)
+				}
+				if strings.Contains(out, "browser") || strings.Contains(out, "JavaScript") {
+					t.Errorf("an empty body still gets browser advice:\n%s", out)
+				}
+				if f.plain {
+					if out != "ERROR: "+wantErr+"\n" {
+						t.Errorf("--plain = %q, want only the ERROR line", out)
+					}
+					return
+				}
+				doc := schemaDoc(t, out, f.asJSON)
+				if got := doc[f.errKey]; got != wantErr {
+					t.Errorf("%s = %v, want %q\n%s", f.errKey, got, wantErr, out)
+				}
+				if got := doc["tier"]; got != "direct" {
+					t.Errorf("tier = %v, want direct on the failed read\n%s", got, out)
+				}
+				h, hasHelp := doc["help"].([]any)
+				if !f.wantHelp {
+					if _, ok := doc["help"]; ok {
+						t.Errorf("--json carries help[]: %s", out)
+					}
+					return
+				}
+				if !hasHelp || len(h) == 0 {
+					t.Fatalf("help = %v, want the check-the-URL step\n%s", doc["help"], out)
+				}
+				if step, _ := h[0].(string); !strings.Contains(step, "Check the URL") || !strings.Contains(step, "llm-extract fetch <url>") {
+					t.Errorf("help[0] = %q, want the check-the-URL step naming llm-extract fetch <url>", step)
+				}
+			})
+		}
+	}
+}
