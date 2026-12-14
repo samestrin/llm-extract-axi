@@ -339,6 +339,9 @@ func extractLinksHelp(result ExtractLinksResult, cause error) []string {
 	// A page over the size cap is not fixed by a longer timeout.
 	case result.Error != "" && errors.Is(cause, fetch.ErrTooLarge):
 		help = []string{"The page is larger than the size cap; raise FETCH_MAX_BYTES if the whole page is wanted, then run the command again", usage}
+	// A retry or a longer timeout reads the same body; fetch can save it.
+	case result.Error != "" && errors.Is(cause, errNotHTMLLinks):
+		help = []string{"Save the body to a file instead: llm-extract fetch " + pathArg("url") + " --output <file>", usage}
 	case result.Error != "":
 		help = []string{"Check the URL is reachable, or raise --timeout, then run the command again", usage}
 	// The generic step would send the agent to extract-relevant, which refuses
@@ -421,12 +424,26 @@ func fetchAndExtractLinks(ctx context.Context, targetURL string, timeout int, vi
 	if err != nil {
 		return nil, "", false, err
 	}
+	// goquery parses any bytes, so a PDF or JSON body would read as a page with
+	// no links. A body sent with no type is sniffed, as pageMarkdown does.
+	ct, named := res.ContentType, res.ContentType
+	if strings.TrimSpace(ct) == "" {
+		ct = http.DetectContentType(res.Body)
+		named = "none sent; the body reads as " + ct
+	}
+	if !isHTMLType(ct) {
+		return nil, res.Tier, false, fmt.Errorf("%w: content type %q", errNotHTMLLinks, named)
+	}
 	links, err = extractLinksFromHTML(bytes.NewReader(res.Body), targetURL)
 	if err == nil && len(links) == 0 {
 		shell = isJavaScriptShell(res.Body)
 	}
 	return links, res.Tier, shell, err
 }
+
+// errNotHTMLLinks is a fetched body that is not an HTML page, so it has no
+// links to read. Not errNotTextBody: a JSON body is text.
+var errNotHTMLLinks = errors.New("the body is not HTML")
 
 // isJavaScriptShell reports whether body has <script> elements and no
 // readable text: htmlToText gives nothing, or only its "# <title>" line, the
