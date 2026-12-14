@@ -740,3 +740,64 @@ func TestDocsSayEmptyBodyIsNotABrowserProblem(t *testing.T) {
 		}
 	}
 }
+
+// TestDocsSayNonHTMLBodyIsAnErrorNotNoLinks defends the docs' side of the
+// non-HTML refusal: "Empty results" left a PDF, an image or a JSON body
+// reading as a page with no links — exit 0 and "no links found", a fact
+// about the tool passed off as a fact about the page. The probes prove the
+// live behaviour first: a JSON body is refused exit 1 with the content
+// type, the refusal carries a help step naming `llm-extract fetch ...
+// --output <file>`, and a linkless HTML page still exits 0 with
+// "no links found", so a docs edit that over-corrects into "extract-links
+// fails on an empty page" fails here too. Only then does the test fail on a
+// docs/output.md whose "Empty results" section never names the refusal or
+// whose exit-code table leaves it out of the exit 1 row.
+func TestDocsSayNonHTMLBodyIsAnErrorNotNoLinks(t *testing.T) {
+	jsonURL := serveBody(t, "application/json", []byte(`{"html":"<a href=\"/a\">a</a>"}`))
+	code, out, _ := runCLI(t, "extract-links", "--url", jsonURL, "--json")
+	if code != 1 {
+		t.Fatalf("a JSON body exited %d, want 1; the probe, not the docs, is wrong:\n%s", code, out)
+	}
+	doc := schemaDoc(t, out, true)
+	if got, _ := doc["error"].(string); !strings.Contains(got, `the body is not HTML: content type "application/json"`) {
+		t.Fatalf("a JSON body failed with %v, want the non-HTML reason naming the content type; the probe, not the docs, is wrong", doc["error"])
+	}
+
+	_, out, _ = runCLI(t, "extract-links", "--url", jsonURL)
+	toon := schemaDoc(t, out, false)
+	help := fmt.Sprint(toon["help"].([]any)...)
+	if !strings.Contains(help, "llm-extract fetch") || !strings.Contains(help, "--output") {
+		t.Fatalf("a refused body's help[] does not name the raw-body step %q; the probe, not the docs, is wrong: %q", "llm-extract fetch ... --output <file>", help)
+	}
+
+	// Counter-probe: an HTML page with no links is still an empty result, so
+	// the docs may keep "no links found" for a page that was parsed.
+	linkless := pageServer(t, http.StatusOK, `<html><head><title>Docs</title></head><body></body></html>`)
+	code, out, _ = runCLI(t, "extract-links", "--url", linkless.URL)
+	if code != 0 || !strings.Contains(out, "no links found") {
+		t.Fatalf("a linkless HTML page exited %d or lost its message; the probe, not the docs, is wrong:\n%s", code, out)
+	}
+
+	docs := readRepoFile(t, "docs/output.md")
+	idx := strings.Index(docs, "## Empty results")
+	if idx < 0 {
+		t.Fatalf("docs/output.md has no \"Empty results\" section to check")
+	}
+	rest := docs[idx+len("## Empty results"):]
+	end := strings.Index(rest, "\n## ")
+	if end >= 0 {
+		rest = rest[:end]
+	}
+	if !strings.Contains(rest, "the body is not HTML") {
+		t.Error(`docs/output.md's "Empty results" section never names the non-HTML refusal ("the body is not HTML"), so a reader can still read a PDF as "no links found"`)
+	}
+	exit1Row := ""
+	for _, line := range strings.Split(docs, "\n") {
+		if strings.HasPrefix(line, "| 1 |") {
+			exit1Row = line
+		}
+	}
+	if !strings.Contains(exit1Row, "extract-links") {
+		t.Error("docs/output.md's exit-code 1 row never names the extract-links non-HTML refusal, so the table under-reports what exits 1")
+	}
+}
