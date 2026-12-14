@@ -1511,3 +1511,93 @@ func TestExtractLinksFlareSolverrReadKeepsPlainNoLinks(t *testing.T) {
 		}
 	}
 }
+
+// Defends Epic 37 T1: extract-links handed every body to the HTML parser, so a
+// PDF, an image or JSON read as "no links found" with exit 0 -- a fact about
+// the tool passed off as a fact about the page. A body that is not HTML must
+// exit 1 naming its content type, keep the tier that fetched it, point to
+// fetch --output, and never reach the model under --context. A header-less
+// body is sniffed: HTML is read as before, anything else is refused.
+func TestExtractLinksRefusesNonHTMLBody(t *testing.T) {
+	t.Setenv("FETCH_PROXY_URL", "")
+	t.Setenv("FETCH_FLARESOLVERR_URL", "")
+	const htmlPage = `<html><head><title>Docs</title></head><body><h1><a href="/top">Top</a></h1></body></html>`
+	pdf := "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n"
+	png := "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
+	cases := []struct {
+		name        string
+		contentType []string // nil sends no Content-Type header at all
+		body        string
+		wantErr     string // "" means the page is read
+	}{
+		{name: "pdf", contentType: []string{"application/pdf"}, body: pdf, wantErr: `the body is not HTML: content type "application/pdf"`},
+		{name: "png", contentType: []string{"image/png"}, body: png, wantErr: `the body is not HTML: content type "image/png"`},
+		// The JSON carries an anchor the HTML parser would find, so a refusal
+		// that came after parsing would rank it and call the model.
+		{name: "json", contentType: []string{"application/json"}, body: `{"html":"<a href=\"/a\">a</a>"}`, wantErr: `the body is not HTML: content type "application/json"`},
+		{name: "header-less pdf", body: pdf, wantErr: `the body is not HTML: content type "none sent; the body reads as application/pdf"`},
+		{name: "header-less html", body: htmlPage},
+		{name: "html with charset", contentType: []string{"text/html; charset=utf-8"}, body: htmlPage},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// nil, not Del: Go's server sniffs a type when the key is absent.
+				w.Header()["Content-Type"] = tc.contentType
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(page.Close)
+			model, prompts := promptRecorder(t, `{"rankings":[{"index":0,"score":90}]}`)
+			pointExtractRelevantAt(t, model)
+			for _, ranked := range []bool{false, true} {
+				args := []string{"extract-links", "--url", page.URL}
+				if ranked {
+					args = append(args, "--context", "top")
+				}
+				code, out, stderr := runCLI(t, args...)
+				doc := schemaDoc(t, out, false)
+				if got := doc["tier"]; got != "direct" {
+					t.Errorf("context=%v: tier = %v, want direct\n%s", ranked, got, out)
+				}
+				help, _ := doc["help"].([]any)
+				if tc.wantErr == "" {
+					if code != 0 || stderr != "" {
+						t.Fatalf("context=%v: exit %d, stderr %q, want a read page:\n%s", ranked, code, stderr, out)
+					}
+					if _, ok := doc["error"]; ok {
+						t.Errorf("context=%v: an HTML page carries an error:\n%s", ranked, out)
+					}
+					if got := fmt.Sprint(doc["total"]); got != "1" {
+						t.Errorf("context=%v: total = %s, want the page's one link\n%s", ranked, got, out)
+					}
+					if len(help) != 1 || !strings.Contains(fmt.Sprint(help[0]), "Read the top link") {
+						t.Errorf("context=%v: help = %v, want the read-the-top-link step", ranked, help)
+					}
+					continue
+				}
+				if code != 1 {
+					t.Errorf("context=%v: exit %d, want 1:\n%s", ranked, code, out)
+				}
+				if got, _ := doc["error"].(string); got != tc.wantErr {
+					t.Errorf("context=%v: error = %q, want %q", ranked, got, tc.wantErr)
+				}
+				if _, ok := doc["total"]; ok {
+					t.Errorf("context=%v: a refused body carries a total, as if it were read:\n%s", ranked, out)
+				}
+				if _, ok := doc["links"]; ok {
+					t.Errorf("context=%v: a refused body carries links:\n%s", ranked, out)
+				}
+				want := []any{"Save the body to a file instead: llm-extract fetch <url> --output <file>", "Run 'llm-extract extract-links --help' for usage"}
+				if fmt.Sprint(help) != fmt.Sprint(want) {
+					t.Errorf("context=%v: help = %q, want %q", ranked, help, want)
+				}
+			}
+			if tc.wantErr != "" && len(prompts()) != 0 {
+				t.Errorf("a refused body reached the model: %d calls", len(prompts()))
+			}
+			if tc.wantErr == "" && len(prompts()) != 1 {
+				t.Errorf("an HTML page with --context made %d model calls, want 1", len(prompts()))
+			}
+		})
+	}
+}
