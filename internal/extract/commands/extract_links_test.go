@@ -1601,3 +1601,146 @@ func TestExtractLinksRefusesNonHTMLBody(t *testing.T) {
 		})
 	}
 }
+
+// serveTyped serves body with contentType, or with no Content-Type header at
+// all when contentType is nil.
+func serveTyped(t *testing.T, contentType []string, body string) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// nil, not Del: Go's server sniffs a type when the key is absent.
+		w.Header()["Content-Type"] = contentType
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// Defends Epic 37 T2: the not-HTML refusal reaches every output form. TOON
+// and --min carry it (as e under --min) with the tier and the fetch --output
+// help[] step; --json and --json --min carry it with the tier and no help[];
+// --plain prints the ERROR line alone. T1's test reads TOON only, so a form
+// that dropped the message, the tier or the step, or printed a link count as
+// if the body were read, would pass it unnoticed. --plain carries no tier for
+// any result, so it is checked for the message alone.
+func TestExtractLinksNonHTMLRefusalEveryOutputForm(t *testing.T) {
+	t.Setenv("FETCH_PROXY_URL", "")
+	t.Setenv("FETCH_FLARESOLVERR_URL", "")
+	bodies := []struct {
+		name        string
+		contentType []string
+		body        string
+		named       string
+	}{
+		{name: "pdf", contentType: []string{"application/pdf"}, body: "%PDF-1.4\n1 0 obj\n", named: "application/pdf"},
+		{name: "json", contentType: []string{"application/json"}, body: `{"html":"<a href=\"/a\">a</a>"}`, named: "application/json"},
+		{name: "header-less pdf", body: "%PDF-1.4\n1 0 obj\n", named: "none sent; the body reads as application/pdf"},
+	}
+	const step = "Save the body to a file instead: llm-extract fetch <url> --output <file>"
+	for _, b := range bodies {
+		for _, f := range jsShellForms {
+			t.Run(b.name+"/"+f.name, func(t *testing.T) {
+				url := serveTyped(t, b.contentType, b.body)
+				wantErr := fmt.Sprintf("the body is not HTML: content type %q", b.named)
+				args := append([]string{"extract-links", "--url", url}, f.args...)
+				code, out, _ := runCLI(t, args...)
+				if code != 1 {
+					t.Errorf("exit %d, want 1:\n%s", code, out)
+				}
+				if f.plain {
+					if out != "ERROR: "+wantErr+"\n" {
+						t.Errorf("--plain = %q, want only the ERROR line", out)
+					}
+					return
+				}
+				errKey := "error"
+				if f.msgKey == "msg" {
+					errKey = "e"
+				}
+				doc := schemaDoc(t, out, f.asJSON)
+				if got := doc[errKey]; got != wantErr {
+					t.Errorf("%s = %v, want %q\n%s", errKey, got, wantErr, out)
+				}
+				if got := doc["tier"]; got != "direct" {
+					t.Errorf("tier = %v, want direct on the refused read\n%s", got, out)
+				}
+				for _, k := range []string{"total", "n", "links", "l", "message", "msg"} {
+					if _, ok := doc[k]; ok {
+						t.Errorf("a refused body carries %s, as if it were read:\n%s", k, out)
+					}
+				}
+				h, hasHelp := doc["help"].([]any)
+				if !f.wantHlp {
+					if _, ok := doc["help"]; ok {
+						t.Errorf("--json carries help[]: %s", out)
+					}
+					return
+				}
+				if !hasHelp || len(h) == 0 || h[0] != step {
+					t.Errorf("help = %v, want %q first\n%s", doc["help"], step, out)
+				}
+			})
+		}
+	}
+}
+
+// Defends Epic 37 T2: the refusal must not catch an HTML page that has no
+// links. With or without a Content-Type header it is read as before in every
+// output form: exit 0, total 0, "no links found", the tier, and the
+// read-the-page-text step where help[] belongs.
+func TestExtractLinksHTMLWithNoLinksEveryOutputForm(t *testing.T) {
+	t.Setenv("FETCH_PROXY_URL", "")
+	t.Setenv("FETCH_FLARESOLVERR_URL", "")
+	const page = `<html><head><title>Plain</title></head><body><p>Nothing to follow here.</p></body></html>`
+	const step = "Read the page text instead: llm-extract extract-relevant --path <url> --context '<what you need>'"
+	for _, ct := range []struct {
+		name        string
+		contentType []string
+	}{
+		{name: "text/html", contentType: []string{"text/html; charset=utf-8"}},
+		{name: "header-less", contentType: nil},
+	} {
+		for _, f := range jsShellForms {
+			t.Run(ct.name+"/"+f.name, func(t *testing.T) {
+				url := serveTyped(t, ct.contentType, page)
+				args := append([]string{"extract-links", "--url", url}, f.args...)
+				code, out, errOut := runCLI(t, args...)
+				if code != 0 {
+					t.Fatalf("exit %d, want 0: out=%s err=%s", code, out, errOut)
+				}
+				if strings.Contains(out, "not HTML") {
+					t.Errorf("an HTML page was refused:\n%s", out)
+				}
+				if f.plain {
+					if !strings.Contains(out, "Total Links: 0\n"+noLinksMessage+"\n") {
+						t.Errorf("--plain lacks the no-links lines:\n%s", out)
+					}
+					return
+				}
+				doc := schemaDoc(t, out, f.asJSON)
+				if got, _ := doc[f.msgKey].(string); got != noLinksMessage {
+					t.Errorf("%s = %q, want %q\n%s", f.msgKey, got, noLinksMessage, out)
+				}
+				totalKey := "total"
+				if f.msgKey == "msg" {
+					totalKey = "n"
+				}
+				if got := fmt.Sprint(doc[totalKey]); got != "0" {
+					t.Errorf("%s = %s, want 0\n%s", totalKey, got, out)
+				}
+				if got := doc["tier"]; got != "direct" {
+					t.Errorf("tier = %v, want direct\n%s", got, out)
+				}
+				h, hasHelp := doc["help"].([]any)
+				if !f.wantHlp {
+					if _, ok := doc["help"]; ok {
+						t.Errorf("--json carries help[]: %s", out)
+					}
+					return
+				}
+				if !hasHelp || len(h) != 1 || h[0] != step {
+					t.Errorf("help = %v, want [%q]\n%s", doc["help"], step, out)
+				}
+			})
+		}
+	}
+}
