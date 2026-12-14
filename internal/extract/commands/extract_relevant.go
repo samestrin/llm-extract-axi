@@ -546,7 +546,7 @@ func fetchURL(ctx context.Context, url string, timeout int, via string) (string,
 		return "", res.Tier, fmt.Errorf("%w: content type %q", errNotTextBody, res.ContentType)
 	}
 	if len(bytes.TrimSpace(res.Body)) == 0 {
-		return "", res.Tier, fmt.Errorf("%w (content type: %q)", errNoReadableText, res.ContentType)
+		return "", res.Tier, fmt.Errorf("%w (content type: %q)", errEmptyBody, res.ContentType)
 	}
 	return string(res.Body), res.Tier, nil
 }
@@ -554,6 +554,11 @@ func fetchURL(ctx context.Context, url string, timeout int, via string) (string,
 // errNotTextBody is a non-HTML body that is not a text type or not valid
 // UTF-8: a PDF or an image, most often. The model cannot read its bytes.
 var errNotTextBody = errors.New("the body is not text")
+
+// errEmptyBody is a non-HTML text body that is empty or whitespace only: the
+// server sent nothing, so no browser would find more. Kept apart from
+// errNoReadableText, whose browser advice would mislead here.
+var errEmptyBody = errors.New("the server returned no content")
 
 // errNoReadableText is an HTML page that converted to no text, or only to the
 // "# <title>" line htmlToText writes: a JavaScript shell, most often. Sending
@@ -1188,6 +1193,8 @@ func extractRelevantHelp(result ExtractRelevantResult) []string {
 	switch {
 	case errors.Is(result.cause, errNoReadableText):
 		help = []string{"Open the page with a browser tool: it has no text without running JavaScript, which llm-extract does not do", usage}
+	case errors.Is(result.cause, errEmptyBody):
+		help = []string{"Check the URL and retry later: the server sent an empty body; 'llm-extract fetch <url>' shows the raw response", usage}
 	case result.Error != "":
 		help = []string{"Fix the cause named in the error, then run the command again", usage}
 	case len(result.ExtractedParts) == 0:

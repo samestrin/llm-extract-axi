@@ -158,9 +158,9 @@ func TestExtractRelevantURLWithNonTextBodyIsAnError(t *testing.T) {
 
 // Defends against an empty text body reading as success: a zero-byte
 // text/plain, JSON or Markdown page was reported as a successful read, and a
-// whitespace-only one was sent to the model. Both must be the no-text error,
-// naming the content type, with no model call; a body with text still reaches
-// the model.
+// whitespace-only one was sent to the model. Both must be the empty-body
+// error, naming the content type, with no model call; a body with text still
+// reaches the model.
 func TestExtractRelevantURLWithEmptyTextBodyIsAnError(t *testing.T) {
 	for _, ct := range []string{"text/plain", "application/json", "text/markdown"} {
 		for _, body := range []string{"", " \n\t\r\n "} {
@@ -173,8 +173,8 @@ func TestExtractRelevantURLWithEmptyTextBodyIsAnError(t *testing.T) {
 					t.Errorf("exit %d, want 1:\n%s", code, out)
 				}
 				got := decodeExtractResult(t, out)
-				if !strings.Contains(got.Error, "no readable text") || !strings.Contains(got.Error, fmt.Sprintf("%q", ct)) {
-					t.Errorf("error = %q, want the no-text reason and %q", got.Error, ct)
+				if !strings.Contains(got.Error, "returned no content") || !strings.Contains(got.Error, fmt.Sprintf("%q", ct)) {
+					t.Errorf("error = %q, want the empty-body reason and %q", got.Error, ct)
 				}
 				if got.Tier == "" {
 					t.Error("the read succeeded but the tier field is empty")
@@ -197,6 +197,75 @@ func TestExtractRelevantURLWithEmptyTextBodyIsAnError(t *testing.T) {
 			}
 			if n := rec.calls.Load(); n == 0 {
 				t.Errorf("no model call for a %s body with text", ct)
+			}
+		})
+	}
+}
+
+// Defends against browser advice for an empty API body: an empty JSON or
+// whitespace-only text/plain body was refused with the JavaScript-shell
+// reason and a browser step, though the server sent nothing and no browser
+// changes that. Those two get their own reason and a check-the-URL step; the
+// two HTML pages keep the browser reason and step. None reaches the model.
+func TestExtractRelevantEmptyBodyIsNotABrowserProblem(t *testing.T) {
+	cases := []struct {
+		name, contentType, body string
+		wantErr, notErr         []string
+		wantHelp, notHelp       string
+	}{
+		{"empty json", "application/json", "",
+			[]string{"returned no content", `"application/json"`}, []string{"browser", "JavaScript", "readable text"},
+			"llm-extract fetch <url>", "browser"},
+		{"whitespace text/plain", "text/plain", " \n\t\r\n ",
+			[]string{"returned no content", `"text/plain"`}, []string{"browser", "JavaScript", "readable text"},
+			"llm-extract fetch <url>", "browser"},
+		{"empty html", "text/html; charset=utf-8", "<html><body></body></html>",
+			[]string{"no readable text", "browser tool"}, []string{"returned no content"},
+			"Open the page with a browser tool", "llm-extract fetch"},
+		{"js shell html", "text/html; charset=utf-8", `<html><head><title>App</title><script src="/app.js"></script></head><body><div id=root></div></body></html>`,
+			[]string{"no readable text", "browser tool", `"App"`}, []string{"returned no content"},
+			"Open the page with a browser tool", "llm-extract fetch"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			url := serveBody(t, c.contentType, []byte(c.body))
+			rec := newMapRecorder(t, func(string) (string, int) { return "a part", http.StatusOK })
+
+			code, out, _ := runCLI(t, "extract-relevant", "--path", url, "--context", "c", "--json")
+			if code != 1 {
+				t.Errorf("exit %d, want 1:\n%s", code, out)
+			}
+			got := decodeExtractResult(t, out)
+			for _, w := range c.wantErr {
+				if !strings.Contains(got.Error, w) {
+					t.Errorf("error = %q, want %q in it", got.Error, w)
+				}
+			}
+			for _, n := range c.notErr {
+				if strings.Contains(got.Error, n) {
+					t.Errorf("error = %q, want no %q in it", got.Error, n)
+				}
+			}
+
+			withAXI(t)
+			code, out, _ = runCLI(t, "extract-relevant", "--path", url, "--context", "c")
+			if code != 1 {
+				t.Errorf("--axi exit %d, want 1:\n%s", code, out)
+			}
+			toon, err := goaxi.Decode(strings.NewReader(out))
+			if err != nil {
+				t.Fatalf("not TOON: %v\n%s", err, out)
+			}
+			help, _ := toon.(map[string]any)["help"].([]any)
+			steps := fmt.Sprint(help...)
+			if !strings.Contains(steps, c.wantHelp) {
+				t.Errorf("help[] = %v, want a step with %q", help, c.wantHelp)
+			}
+			if strings.Contains(steps, c.notHelp) {
+				t.Errorf("help[] = %v, want no %q", help, c.notHelp)
+			}
+			if n := rec.calls.Load(); n != 0 {
+				t.Errorf("%d model calls for a %s body that was refused", n, c.name)
 			}
 		})
 	}
