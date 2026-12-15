@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -91,15 +90,6 @@ func (c *LLMClient) CompleteMessagesStream(ctx context.Context, messages []Messa
 
 	var lastErr error
 	for attempt := 0; attempt <= c.MaxRetries; attempt++ {
-		if attempt > 0 {
-			delay := time.Duration(float64(c.RetryDelay) * math.Pow(c.RetryBackoff, float64(attempt-1)))
-			select {
-			case <-ctx.Done():
-				return "", ctx.Err()
-			case <-time.After(delay):
-			}
-		}
-
 		content, receivedAny, err := c.doStreamRequest(ctx, req, idleTimeout)
 		if err == nil {
 			return content, nil
@@ -110,19 +100,22 @@ func (c *LLMClient) CompleteMessagesStream(ctx context.Context, messages []Messa
 			if !isRetryable(apiErr.StatusCode) {
 				return "", err
 			}
-			lastErr = err
-			continue
-		}
-
-		if isTimeoutErr(err) {
-			return "", err
-		}
-
-		if receivedAny {
-			return "", err
+		} else {
+			if isTimeoutErr(err) {
+				return "", err
+			}
+			if receivedAny {
+				return "", err
+			}
 		}
 
 		lastErr = err
+		if attempt == c.MaxRetries {
+			break
+		}
+		if waitErr := c.waitForRetry(ctx, attempt, err); waitErr != nil {
+			return "", waitErr
+		}
 	}
 
 	return "", fmt.Errorf("max retries exceeded: %w", lastErr)
@@ -188,7 +181,7 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return "", false, newAPIError(resp.StatusCode, body)
+		return "", false, newAPIError(resp.StatusCode, body, resp.Header.Get("Retry-After"))
 	}
 
 	// Liveness is byte-level: every received chunk of the body re-arms the

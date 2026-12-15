@@ -382,7 +382,9 @@ func runRetryAfterStopCase(t *testing.T, streaming bool, header string, timeLeft
 	}))
 	defer server.Close()
 
-	now := time.Date(2026, time.December, 15, 12, 0, 0, 0, time.UTC)
+	// The HTTP transport uses the real context clock, so anchor its deadline to
+	// the same fixed instant supplied to the retry helper.
+	now := time.Now().UTC().Truncate(time.Second)
 	ctx := t.Context()
 	if timeLeft > 0 {
 		var cancel context.CancelFunc
