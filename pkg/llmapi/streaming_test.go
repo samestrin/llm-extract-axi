@@ -1,6 +1,7 @@
 package llmapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -258,6 +259,7 @@ func TestLLMClient_Stream_RetryableStatusBeforeContent(t *testing.T) {
 
 	client := NewLLMClient("test-key", server.URL, "test-model")
 	client.RetryDelay = 10 * time.Millisecond
+	client.sleep = func(_ context.Context, _ time.Duration) error { return nil }
 
 	result, err := client.CompleteMessagesStream(t.Context(), []Message{{Role: "user", Content: "hi"}}, 5*time.Second)
 
@@ -326,4 +328,33 @@ func TestLLMClient_Stream_JSONFallback_SlowBodyIsLive(t *testing.T) {
 	if result != "slow but steady" {
 		t.Errorf("result = %q, want \"slow but steady\"", result)
 	}
+}
+
+// Defends the streaming retry path against ignoring endpoint waits: all
+// pre-content 429/503 cases use the same fake-clock behavior as plain calls.
+func TestLLMClient_Stream_RetryAfterWait(t *testing.T) {
+	now := time.Date(2026, time.December, 15, 12, 0, 0, 0, time.UTC)
+	for _, tc := range retryAfterWaitCases(now) {
+		t.Run(tc.name, func(t *testing.T) {
+			runRetryAfterWaitCase(t, true, tc, now)
+		})
+	}
+}
+
+// Defends the streaming path against sending an unaffordable retry: excessive
+// waits stop before sleep, preserving APIError and any context deadline cause.
+func TestLLMClient_Stream_RetryAfterStopsRetries(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	t.Run("over cap delta", func(t *testing.T) {
+		runRetryAfterStopCase(t, true, "31", 0, now)
+	})
+	t.Run("over cap HTTP date", func(t *testing.T) {
+		runRetryAfterStopCase(t, true, now.Add(31*time.Second).Format(http.TimeFormat), 0, now)
+	})
+	t.Run("over cap long delta", func(t *testing.T) {
+		runRetryAfterStopCase(t, true, "200000000000000000000000000000", 0, now)
+	})
+	t.Run("no room for retry", func(t *testing.T) {
+		runRetryAfterStopCase(t, true, "10", 10*time.Second, now)
+	})
 }

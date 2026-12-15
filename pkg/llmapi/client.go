@@ -29,6 +29,9 @@ type LLMClient struct {
 	MaxRetries   int
 	RetryDelay   time.Duration
 	RetryBackoff float64 // Multiplier for exponential backoff
+
+	now   func() time.Time
+	sleep func(context.Context, time.Duration) error
 }
 
 // NewLLMClient creates a new LLM client with the given configuration.
@@ -111,7 +114,8 @@ type APIError struct {
 		Type    string `json:"type"`
 		Code    string `json:"code"`
 	} `json:"error"`
-	StatusCode int `json:"-"` // HTTP status code
+	StatusCode int    `json:"-"` // HTTP status code
+	RetryAfter string `json:"-"` // Retry-After response header
 }
 
 // Complete sends a chat completion request and returns the response content.
@@ -162,45 +166,106 @@ func (c *LLMClient) doRequestWithRetry(ctx context.Context, req ChatRequest) (st
 	var lastErr error
 
 	for attempt := 0; attempt <= c.MaxRetries; attempt++ {
-		if attempt > 0 {
-			// Calculate backoff delay
-			delay := time.Duration(float64(c.RetryDelay) * math.Pow(c.RetryBackoff, float64(attempt-1)))
-
-			select {
-			case <-ctx.Done():
-				return "", ctx.Err()
-			case <-time.After(delay):
-				// Continue with retry
-			}
-		}
-
 		result, err := c.doRequest(ctx, req)
 		if err == nil {
 			return result, nil
 		}
 
-		// Check if error is retryable
 		var apiErr *APIError
 		if errors.As(err, &apiErr) {
 			if !isRetryable(apiErr.StatusCode) {
 				return "", err
 			}
-			lastErr = err
-			continue
+		} else {
+			// A timed-out attempt is never retried: for a given prompt the timeout
+			// is deterministic, and re-sending forces the backend to repeat the
+			// entire prefill for zero benefit.
+			if isTimeoutErr(err) {
+				return "", err
+			}
+			// Other network errors (connection refused/reset, DNS) are retryable.
 		}
 
-		// A timed-out attempt is never retried: for a given prompt the timeout
-		// is deterministic, and re-sending forces the backend to repeat the
-		// entire prefill for zero benefit.
-		if isTimeoutErr(err) {
-			return "", err
-		}
-
-		// Other network errors (connection refused/reset, DNS) are retryable
 		lastErr = err
+		if attempt == c.MaxRetries {
+			break
+		}
+		if waitErr := c.waitForRetry(ctx, attempt, err); waitErr != nil {
+			return "", waitErr
+		}
 	}
 
 	return "", fmt.Errorf("max retries exceeded: %w", lastErr)
+}
+
+const maxRetryAfter = 30 * time.Second
+
+// waitForRetry applies Retry-After to 429/503 responses and otherwise retains
+// the exponential fallback shared by plain and streaming requests.
+func (c *LLMClient) waitForRetry(ctx context.Context, attempt int, requestErr error) error {
+	delay := time.Duration(float64(c.RetryDelay) * math.Pow(c.RetryBackoff, float64(attempt)))
+
+	var apiErr *APIError
+	if errors.As(requestErr, &apiErr) &&
+		(apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode == http.StatusServiceUnavailable) &&
+		apiErr.RetryAfter != "" {
+		now := time.Now()
+		if c.now != nil {
+			now = c.now()
+		}
+
+		seconds := 0
+		deltaSeconds := true
+		for i := 0; i < len(apiErr.RetryAfter); i++ {
+			digit := apiErr.RetryAfter[i]
+			if digit < '0' || digit > '9' {
+				deltaSeconds = false
+				break
+			}
+			if seconds <= int(maxRetryAfter/time.Second) {
+				seconds = seconds*10 + int(digit-'0')
+			}
+		}
+
+		useRetryAfter := false
+		if deltaSeconds {
+			if seconds > int(maxRetryAfter/time.Second) {
+				return fmt.Errorf("cannot honor Retry-After %q for status %d: wait exceeds 30s cap: %w", apiErr.RetryAfter, apiErr.StatusCode, requestErr)
+			}
+			delay = time.Duration(seconds) * time.Second
+			useRetryAfter = true
+		} else if retryAt, err := http.ParseTime(apiErr.RetryAfter); err == nil {
+			if retryDelay := retryAt.Sub(now); retryDelay > 0 {
+				if retryDelay > maxRetryAfter {
+					return fmt.Errorf("cannot honor Retry-After %q for status %d: wait exceeds 30s cap: %w", apiErr.RetryAfter, apiErr.StatusCode, requestErr)
+				}
+				delay = retryDelay
+				useRetryAfter = true
+			}
+		}
+
+		if useRetryAfter {
+			cause := ctx.Err()
+			if deadline, ok := ctx.Deadline(); cause == nil && ok && delay >= deadline.Sub(now) {
+				cause = context.DeadlineExceeded
+			}
+			if cause != nil {
+				return fmt.Errorf("cannot honor Retry-After %q for status %d within the context deadline with room for retry: %w; %w", apiErr.RetryAfter, apiErr.StatusCode, requestErr, cause)
+			}
+		}
+	}
+
+	if c.sleep != nil {
+		return c.sleep(ctx, delay)
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 // isTimeoutErr reports whether err is a timeout or cancellation: the
@@ -260,7 +325,7 @@ func (c *LLMClient) doRequest(ctx context.Context, req ChatRequest) (string, err
 
 	// Check for HTTP errors
 	if resp.StatusCode != http.StatusOK {
-		return "", newAPIError(resp.StatusCode, body)
+		return "", newAPIError(resp.StatusCode, body, resp.Header.Get("Retry-After"))
 	}
 
 	// Parse response
@@ -283,8 +348,8 @@ func (c *LLMClient) doRequest(ctx context.Context, req ChatRequest) (string, err
 // already carries the status and message) after the outer message that repeats
 // them. Returning the pointer keeps errors.As finding the *APIError while
 // Error() renders the status and message exactly once.
-func newAPIError(statusCode int, body []byte) error {
-	apiErr := &APIError{StatusCode: statusCode}
+func newAPIError(statusCode int, body []byte, retryAfter string) error {
+	apiErr := &APIError{StatusCode: statusCode, RetryAfter: retryAfter}
 	if json.Unmarshal(body, apiErr) == nil && apiErr.ErrorInfo.Message != "" {
 		return apiErr
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -87,7 +88,7 @@ func TestLLMClient_Complete_APIError(t *testing.T) {
 // errors.As still finds the *APIError for the retry logic.
 func TestNewAPIErrorIsSingleAndAsable(t *testing.T) {
 	t.Run("message", func(t *testing.T) {
-		err := newAPIError(http.StatusUnauthorized, []byte(`{"error":{"message":"bad key"}}`))
+		err := newAPIError(http.StatusUnauthorized, []byte(`{"error":{"message":"bad key"}}`), "7")
 		if got := err.Error(); got != "API error (401): bad key" {
 			t.Errorf("Error() = %q, want the exact single message", got)
 		}
@@ -95,9 +96,12 @@ func TestNewAPIErrorIsSingleAndAsable(t *testing.T) {
 		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusUnauthorized || apiErr.ErrorInfo.Message != "bad key" {
 			t.Errorf("errors.As did not find the *APIError: %+v", apiErr)
 		}
+		if apiErr.RetryAfter != "7" {
+			t.Errorf("RetryAfter = %q, want the response header value %q", apiErr.RetryAfter, "7")
+		}
 	})
 	t.Run("no message", func(t *testing.T) {
-		err := newAPIError(http.StatusInternalServerError, []byte("not json"))
+		err := newAPIError(http.StatusInternalServerError, []byte("not json"), "")
 		if got := err.Error(); got != "API error (500): status 500" {
 			t.Errorf("Error() = %q, want the status fallback", got)
 		}
@@ -274,4 +278,170 @@ func TestCompleteMessagesWithFormatSendsResponseFormat(t *testing.T) {
 	if _, ok := bodies[1]["response_format"]; ok {
 		t.Errorf("CompleteMessages sent response_format: %s", bodies[1]["response_format"])
 	}
+}
+
+type retryAfterWaitCase struct {
+	name       string
+	statusCode int
+	header     string
+	wantDelay  time.Duration
+}
+
+func retryAfterWaitCases(now time.Time) []retryAfterWaitCase {
+	return []retryAfterWaitCase{
+		{name: "delta seconds", statusCode: http.StatusTooManyRequests, header: "3", wantDelay: 3 * time.Second},
+		{name: "future HTTP date", statusCode: http.StatusServiceUnavailable, header: now.Add(4 * time.Second).Format(http.TimeFormat), wantDelay: 4 * time.Second},
+		{name: "past HTTP date uses fallback", statusCode: http.StatusTooManyRequests, header: now.Add(-time.Second).Format(http.TimeFormat), wantDelay: 2 * time.Second},
+		{name: "missing header uses fallback", statusCode: http.StatusServiceUnavailable, wantDelay: 2 * time.Second},
+		{name: "malformed header uses fallback", statusCode: http.StatusTooManyRequests, header: "soon", wantDelay: 2 * time.Second},
+		{name: "negative delta uses fallback", statusCode: http.StatusServiceUnavailable, header: "-1", wantDelay: 2 * time.Second},
+		{name: "exactly at cap", statusCode: http.StatusTooManyRequests, header: "30", wantDelay: 30 * time.Second},
+	}
+}
+
+func runRetryAfterWaitCase(t *testing.T, streaming bool, tc retryAfterWaitCase, now time.Time) {
+	t.Helper()
+	var mu sync.Mutex
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			if tc.header != "" {
+				w.Header().Set("Retry-After", tc.header)
+			}
+			w.WriteHeader(tc.statusCode)
+			return
+		}
+		if streaming {
+			flusher := sseHandler(t, w)
+			_, _ = fmt.Fprint(w, sseChunkBody("recovered"))
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			flusher.Flush()
+			return
+		}
+		_ = json.NewEncoder(w).Encode(ChatResponse{Choices: []Choice{{Message: Message{Content: "recovered"}}}})
+	}))
+	defer server.Close()
+
+	client := NewLLMClient("test-key", server.URL, "test-model")
+	client.now = func() time.Time { return now }
+	var sleeps []time.Duration
+	client.sleep = func(_ context.Context, delay time.Duration) error {
+		sleeps = append(sleeps, delay)
+		return nil
+	}
+
+	var result string
+	var err error
+	if streaming {
+		result, err = client.CompleteMessagesStream(t.Context(), []Message{{Role: "user", Content: "hi"}}, time.Second)
+	} else {
+		result, err = client.CompleteMessages(t.Context(), []Message{{Role: "user", Content: "hi"}})
+	}
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	if result != "recovered" {
+		t.Errorf("result = %q, want %q", result, "recovered")
+	}
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 2 {
+		t.Errorf("server invoked %d times, want 2", gotCalls)
+	}
+	if len(sleeps) != 1 || sleeps[0] != tc.wantDelay {
+		t.Errorf("sleeps = %v, want [%s]", sleeps, tc.wantDelay)
+	}
+}
+
+// Defends endpoint-directed waits and the legacy fallback schedule: only a
+// valid 429/503 Retry-After replaces the fixed delay, with 30 seconds allowed.
+func TestLLMClient_RetryAfterWait(t *testing.T) {
+	now := time.Date(2026, time.December, 15, 12, 0, 0, 0, time.UTC)
+	for _, tc := range retryAfterWaitCases(now) {
+		t.Run(tc.name, func(t *testing.T) {
+			runRetryAfterWaitCase(t, false, tc, now)
+		})
+	}
+}
+
+func runRetryAfterStopCase(t *testing.T, streaming bool, header string, timeLeft time.Duration, now time.Time) {
+	t.Helper()
+	var mu sync.Mutex
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		w.Header().Set("Retry-After", header)
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer server.Close()
+
+	// The HTTP transport uses the real context clock, so anchor its deadline to
+	// the same fixed instant supplied to the retry helper.
+	ctx := t.Context()
+	if timeLeft > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, now.Add(timeLeft))
+		defer cancel()
+	}
+	client := NewLLMClient("test-key", server.URL, "test-model")
+	client.now = func() time.Time { return now }
+	var sleeps []time.Duration
+	client.sleep = func(_ context.Context, delay time.Duration) error {
+		sleeps = append(sleeps, delay)
+		return nil
+	}
+
+	var err error
+	if streaming {
+		_, err = client.CompleteMessagesStream(ctx, []Message{{Role: "user", Content: "hi"}}, time.Second)
+	} else {
+		_, err = client.CompleteMessages(ctx, []Message{{Role: "user", Content: "hi"}})
+	}
+	if err == nil {
+		t.Fatal("request succeeded, want immediate Retry-After failure")
+	}
+	if !strings.Contains(err.Error(), "429") || !strings.Contains(err.Error(), header) {
+		t.Errorf("error = %q, want status 429 and exact Retry-After value %q", err, header)
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.RetryAfter != header {
+		t.Errorf("errors.As did not preserve the APIError and Retry-After: %v", err)
+	}
+	if timeLeft > 0 && !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("error = %v, want context.DeadlineExceeded in the chain", err)
+	}
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Errorf("server invoked %d times, want 1 (no retry may be sent)", gotCalls)
+	}
+	if len(sleeps) != 0 {
+		t.Errorf("sleeps = %v, want none", sleeps)
+	}
+}
+
+// Defends the fixed ceiling and whole-call timeout: an excessive wait fails
+// before sleeping or re-sending, retaining both API and deadline causes.
+func TestLLMClient_RetryAfterStopsRetries(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	t.Run("over cap delta", func(t *testing.T) {
+		runRetryAfterStopCase(t, false, "31", 0, now)
+	})
+	t.Run("over cap HTTP date", func(t *testing.T) {
+		runRetryAfterStopCase(t, false, now.Add(31*time.Second).Format(http.TimeFormat), 0, now)
+	})
+	t.Run("over cap long delta", func(t *testing.T) {
+		runRetryAfterStopCase(t, false, "200000000000000000000000000000", 0, now)
+	})
+	t.Run("no room for retry", func(t *testing.T) {
+		runRetryAfterStopCase(t, false, "10", 10*time.Second, now)
+	})
 }
