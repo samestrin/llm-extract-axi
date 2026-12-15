@@ -287,6 +287,9 @@ func TestFetchNonUTF8CharsetHelp(t *testing.T) {
 		// iso-2022-kr maps to the replacement encoding, which decodes to
 		// U+FFFD: named as declared, with no markdown step.
 		{"replacement charset html", "text/html; charset=ISO-2022-KR", charsetPage("iso-8859-1", ""), []string{only("ISO-2022-KR")}},
+		// A type that is not text keeps the binary line even when it
+		// declares a charset.
+		{"png declaring a charset", "image/png; charset=iso-8859-1", []byte(png), []string{fetchHelpBinary}},
 		{"png", "image/png", []byte(png), []string{fetchHelpBinary}},
 		{"text, no charset declared", "text/plain", []byte("caf\xe9"), []string{fetchHelpBinary}},
 		{"declares utf-8, is not", "text/plain; charset=utf-8", []byte("caf\xe9"), []string{fetchHelpBinary}},
