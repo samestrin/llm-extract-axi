@@ -3,6 +3,7 @@ package commands
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -250,5 +251,85 @@ func TestFetchCmdMaxBytesZeroIsRefused(t *testing.T) {
 	code, out, errOut := runFetchCmd(t, srv.URL, "--max-bytes", "0")
 	if code != 2 || !strings.Contains(out, "--max-bytes") {
 		t.Fatalf("--max-bytes 0 not refused: code=%d out=%q err=%q", code, out, errOut)
+	}
+}
+
+// Defends epic 38 T2: plain fetch keeps refusing a body that is not UTF-8
+// (body empty, truncated, bytes the received size, exit 0), and help[] says
+// what to do with one that declares another charset: it names the charset
+// (canonical when known, as declared when not), offers --format markdown only
+// for an HTML page whose charset can be decoded, and --output always. A PNG,
+// or a body that declares UTF-8 and is not, keeps the plain binary line.
+// --output saves the bytes exactly as served. Printing the body, dropping the
+// charset, offering markdown for text/plain or an unknown charset, or
+// converting the saved bytes turns a case red.
+func TestFetchNonUTF8CharsetHelp(t *testing.T) {
+	t.Setenv("FETCH_MAX_RETRIES", "0")
+	const save = "Run again with --output <file> to save its bytes as received"
+	markdown := func(name string) string {
+		return `The body is in charset "` + name + `", not UTF-8; run again with --format markdown to read the page decoded`
+	}
+	only := func(name string) string {
+		return `The body is in charset "` + name + `", not UTF-8; run again with --output <file> to save its bytes as received`
+	}
+	png := "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe"
+	cases := []struct {
+		name, contentType string
+		body              []byte
+		help              []string
+	}{
+		// iso-8859-1 is a label of windows-1252 in the WHATWG table
+		// charset.Lookup follows, so the canonical name is windows-1252.
+		{"iso-8859-1 html", "text/html; charset=iso-8859-1", charsetPage("iso-8859-1", ""), []string{markdown("windows-1252"), save}},
+		{"shift_jis text", "text/plain; charset=shift_jis", []byte("\x82\xa0\x82\xa2 plain text"), []string{only("shift_jis")}},
+		{"meta charset, no header", "", charsetPage("iso-8859-1", `<meta charset="ISO-8859-1">`), []string{markdown("windows-1252"), save}},
+		{"unknown charset html", "text/html; charset=x-not-a-charset", charsetPage("iso-8859-1", ""), []string{only("x-not-a-charset")}},
+		{"png", "image/png", []byte(png), []string{fetchHelpBinary}},
+		{"declares utf-8, is not", "text/plain; charset=utf-8", []byte("caf\xe9"), []string{fetchHelpBinary}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			url := serveMarkdownPage(t, tc.contentType, tc.body).url
+			for _, asJSON := range []bool{false, true} {
+				args := []string{"fetch", url}
+				if asJSON {
+					args = append(args, "--json")
+				}
+				code, stdout, stderr := runCLI(t, args...)
+				if code != 0 {
+					t.Fatalf("exit %d; stdout=%q stderr=%q", code, stdout, stderr)
+				}
+				doc := decodeFetchDoc(t, stdout, asJSON)
+				if doc["body"] != "" || doc["truncated"] != true || docNumber(doc, "bytes") != fmt.Sprint(len(tc.body)) {
+					t.Errorf("json=%v: body=%q truncated=%v bytes=%v, want empty, true, %d", asJSON, doc["body"], doc["truncated"], doc["bytes"], len(tc.body))
+				}
+				var help []string
+				if raw, ok := doc["help"].([]any); ok {
+					for _, h := range raw {
+						help = append(help, fmt.Sprint(h))
+					}
+				}
+				want := tc.help
+				if asJSON {
+					want = nil // help[] is TOON only
+				}
+				if !slices.Equal(help, want) {
+					t.Errorf("json=%v: help = %q, want %q", asJSON, help, want)
+				}
+			}
+
+			out := filepath.Join(t.TempDir(), "page.bin")
+			code, stdout, stderr := runCLI(t, "fetch", url, "--output", out)
+			if code != 0 {
+				t.Fatalf("--output exit %d; stdout=%q stderr=%q", code, stdout, stderr)
+			}
+			saved, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(saved, tc.body) {
+				t.Errorf("--output saved %q, want the served bytes %q", saved, tc.body)
+			}
+		})
 	}
 }
