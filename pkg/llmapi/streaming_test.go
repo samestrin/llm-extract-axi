@@ -344,10 +344,17 @@ func TestLLMClient_Stream_RetryAfterWait(t *testing.T) {
 // Defends the streaming path against sending an unaffordable retry: excessive
 // waits stop before sleep, preserving APIError and any context deadline cause.
 func TestLLMClient_Stream_RetryAfterStopsRetries(t *testing.T) {
-	t.Run("over cap", func(t *testing.T) {
-		runRetryAfterStopCase(t, true, "31", 0)
+	now := time.Now().UTC().Truncate(time.Second)
+	t.Run("over cap delta", func(t *testing.T) {
+		runRetryAfterStopCase(t, true, "31", 0, now)
+	})
+	t.Run("over cap HTTP date", func(t *testing.T) {
+		runRetryAfterStopCase(t, true, now.Add(31*time.Second).Format(http.TimeFormat), 0, now)
+	})
+	t.Run("over cap long delta", func(t *testing.T) {
+		runRetryAfterStopCase(t, true, "200000000000000000000000000000", 0, now)
 	})
 	t.Run("no room for retry", func(t *testing.T) {
-		runRetryAfterStopCase(t, true, "10", 10*time.Second)
+		runRetryAfterStopCase(t, true, "10", 10*time.Second, now)
 	})
 }

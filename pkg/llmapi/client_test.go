@@ -369,7 +369,7 @@ func TestLLMClient_RetryAfterWait(t *testing.T) {
 	}
 }
 
-func runRetryAfterStopCase(t *testing.T, streaming bool, header string, timeLeft time.Duration) {
+func runRetryAfterStopCase(t *testing.T, streaming bool, header string, timeLeft time.Duration, now time.Time) {
 	t.Helper()
 	var mu sync.Mutex
 	calls := 0
@@ -384,7 +384,6 @@ func runRetryAfterStopCase(t *testing.T, streaming bool, header string, timeLeft
 
 	// The HTTP transport uses the real context clock, so anchor its deadline to
 	// the same fixed instant supplied to the retry helper.
-	now := time.Now().UTC().Truncate(time.Second)
 	ctx := t.Context()
 	if timeLeft > 0 {
 		var cancel context.CancelFunc
@@ -432,10 +431,17 @@ func runRetryAfterStopCase(t *testing.T, streaming bool, header string, timeLeft
 // Defends the fixed ceiling and whole-call timeout: an excessive wait fails
 // before sleeping or re-sending, retaining both API and deadline causes.
 func TestLLMClient_RetryAfterStopsRetries(t *testing.T) {
-	t.Run("over cap", func(t *testing.T) {
-		runRetryAfterStopCase(t, false, "31", 0)
+	now := time.Now().UTC().Truncate(time.Second)
+	t.Run("over cap delta", func(t *testing.T) {
+		runRetryAfterStopCase(t, false, "31", 0, now)
+	})
+	t.Run("over cap HTTP date", func(t *testing.T) {
+		runRetryAfterStopCase(t, false, now.Add(31*time.Second).Format(http.TimeFormat), 0, now)
+	})
+	t.Run("over cap long delta", func(t *testing.T) {
+		runRetryAfterStopCase(t, false, "200000000000000000000000000000", 0, now)
 	})
 	t.Run("no room for retry", func(t *testing.T) {
-		runRetryAfterStopCase(t, false, "10", 10*time.Second)
+		runRetryAfterStopCase(t, false, "10", 10*time.Second, now)
 	})
 }
