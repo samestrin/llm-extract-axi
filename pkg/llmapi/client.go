@@ -164,6 +164,7 @@ func (c *LLMClient) CompleteMessagesWithFormat(ctx context.Context, messages []M
 // doRequestWithRetry executes the API request with retry logic for transient errors.
 func (c *LLMClient) doRequestWithRetry(ctx context.Context, req ChatRequest) (string, error) {
 	var lastErr error
+	var lastRetryAfter string
 
 	for attempt := 0; attempt <= c.MaxRetries; attempt++ {
 		result, err := c.doRequest(ctx, req)
@@ -187,6 +188,9 @@ func (c *LLMClient) doRequestWithRetry(ctx context.Context, req ChatRequest) (st
 		}
 
 		lastErr = err
+		if apiErr != nil && apiErr.RetryAfter != "" {
+			lastRetryAfter = apiErr.RetryAfter
+		}
 		if attempt == c.MaxRetries {
 			break
 		}
@@ -195,7 +199,7 @@ func (c *LLMClient) doRequestWithRetry(ctx context.Context, req ChatRequest) (st
 		}
 	}
 
-	return "", fmt.Errorf("max retries exceeded: %w", lastErr)
+	return "", retriesExhaustedErr(c.MaxRetries+1, lastErr, lastRetryAfter)
 }
 
 const maxRetryAfter = 30 * time.Second
@@ -360,4 +364,19 @@ func newAPIError(statusCode int, body []byte, retryAfter string) error {
 // Error implements the error interface for APIError.
 func (e *APIError) Error() string {
 	return fmt.Sprintf("API error (%d): %s", e.StatusCode, e.ErrorInfo.Message)
+}
+
+// retriesExhaustedErr is the error for a call that used every retry. It names
+// how many requests were sent, the final status and the last Retry-After the
+// endpoint gave on any attempt (omitted when it gave none), and wraps lastErr
+// so errors.As still finds the *APIError.
+func retriesExhaustedErr(attempts int, lastErr error, lastRetryAfter string) error {
+	var apiErr *APIError
+	if !errors.As(lastErr, &apiErr) {
+		return fmt.Errorf("max retries exceeded after %d attempts: %w", attempts, lastErr)
+	}
+	if lastRetryAfter == "" {
+		return fmt.Errorf("max retries exceeded after %d attempts (status %d): %w", attempts, apiErr.StatusCode, lastErr)
+	}
+	return fmt.Errorf("max retries exceeded after %d attempts (status %d, last Retry-After %q): %w", attempts, apiErr.StatusCode, lastRetryAfter, lastErr)
 }

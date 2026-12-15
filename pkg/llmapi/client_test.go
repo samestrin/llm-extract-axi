@@ -445,3 +445,111 @@ func TestLLMClient_RetryAfterStopsRetries(t *testing.T) {
 		runRetryAfterStopCase(t, false, "10", 10*time.Second, now)
 	})
 }
+
+type retriesExhaustedCase struct {
+	name       string
+	statusCode int
+	header     string
+	wantErr    string
+}
+
+func retriesExhaustedCases() []retriesExhaustedCase {
+	return []retriesExhaustedCase{
+		{
+			name:       "429 with Retry-After",
+			statusCode: http.StatusTooManyRequests,
+			header:     "1",
+			wantErr:    `max retries exceeded after 4 attempts (status 429, last Retry-After "1"): API error (429): status 429`,
+		},
+		{
+			name:       "429 without Retry-After",
+			statusCode: http.StatusTooManyRequests,
+			wantErr:    `max retries exceeded after 4 attempts (status 429): API error (429): status 429`,
+		},
+		{
+			name:       "503 with Retry-After",
+			statusCode: http.StatusServiceUnavailable,
+			header:     "2",
+			wantErr:    `max retries exceeded after 4 attempts (status 503, last Retry-After "2"): API error (503): status 503`,
+		},
+		{
+			name:       "503 without Retry-After",
+			statusCode: http.StatusServiceUnavailable,
+			wantErr:    `max retries exceeded after 4 attempts (status 503): API error (503): status 503`,
+		},
+	}
+}
+
+func runRetriesExhaustedCase(t *testing.T, streaming bool, tc retriesExhaustedCase) {
+	t.Helper()
+	var mu sync.Mutex
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		if tc.header != "" {
+			w.Header().Set("Retry-After", tc.header)
+		}
+		w.WriteHeader(tc.statusCode)
+	}))
+	defer server.Close()
+
+	client := NewLLMClient("test-key", server.URL, "test-model")
+	client.sleep = func(_ context.Context, _ time.Duration) error { return nil }
+
+	var err error
+	if streaming {
+		_, err = client.CompleteMessagesStream(t.Context(), []Message{{Role: "user", Content: "hi"}}, time.Second)
+	} else {
+		_, err = client.CompleteMessages(t.Context(), []Message{{Role: "user", Content: "hi"}})
+	}
+	if err == nil {
+		t.Fatal("request succeeded, want failure after retries")
+	}
+	if err.Error() != tc.wantErr {
+		t.Errorf("error = %q\nwant    %q", err.Error(), tc.wantErr)
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != tc.statusCode {
+		t.Errorf("errors.As did not find the *APIError with status %d: %v", tc.statusCode, err)
+	}
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 4 {
+		t.Errorf("server invoked %d times, want 4", gotCalls)
+	}
+}
+
+// Defends a failed run saying what happened: the final error names the
+// status, how many requests were sent and the last Retry-After the endpoint
+// gave (and omits that part when it gave none), not a bare "max retries
+// exceeded", while errors.As still reaches the *APIError.
+func TestLLMClient_RetriesExhaustedError(t *testing.T) {
+	for _, tc := range retriesExhaustedCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			runRetriesExhaustedCase(t, false, tc)
+		})
+	}
+}
+
+// Defends the attempt count against an off-by-one and the Retry-After part
+// against reporting a stale value: the header is the last one seen across
+// attempts even when the final response sent none, and a non-API final error
+// carries no status part.
+func TestRetriesExhaustedErrText(t *testing.T) {
+	apiErr := newAPIError(http.StatusBadGateway, nil, "")
+	if got, want := retriesExhaustedErr(2, apiErr, "5").Error(),
+		`max retries exceeded after 2 attempts (status 502, last Retry-After "5"): API error (502): status 502`; got != want {
+		t.Errorf("error = %q, want %q", got, want)
+	}
+	netErr := errors.New("request failed: connection refused")
+	got := retriesExhaustedErr(4, netErr, "")
+	if want := "max retries exceeded after 4 attempts: request failed: connection refused"; got.Error() != want {
+		t.Errorf("error = %q, want %q", got, want)
+	}
+	if !errors.Is(got, netErr) {
+		t.Errorf("error chain lost the last request error: %v", got)
+	}
+}
