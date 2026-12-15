@@ -83,6 +83,11 @@ type ExtractRelevantResult struct {
 	// counted. BytesSent is the sum of the counted prompts.
 	ModelCalls *int64 `json:"model_calls,omitempty"`
 	MC         *int64 `json:"mc,omitempty"`
+	// Retries counts the requests sent beyond the first of each model call:
+	// the client's retries of a 429 or 5xx. They are in model_calls too.
+	// Absent when no request was retried.
+	Retries *int64 `json:"retries,omitempty"`
+	RT      *int64 `json:"rt,omitempty"`
 	// Truncated says the model did not read the whole input: chunks past
 	// --max-chunks were not sent, so the content past that bound is unread.
 	// No prompt is cut; maxRelevantPromptBytes sizes each chunk instead.
@@ -140,6 +145,10 @@ var llmPrompts, llmPromptsCut atomic.Int64
 // model_calls. Reset with llmBytesSent.
 var llmCalls atomic.Int64
 
+// llmRetries counts the requests sent in one run beyond the first of each
+// model call: retries. Reset with llmBytesSent.
+var llmRetries atomic.Int64
+
 // relevantFormatRefused remembers an endpoint's 400 to response_format for the
 // rest of the run. Concurrent chunk calls may read and set it at the same time.
 var relevantFormatRefused atomic.Bool
@@ -155,6 +164,7 @@ func resetModelUse() {
 	llmPrompts.Store(0)
 	llmPromptsCut.Store(0)
 	llmCalls.Store(0)
+	llmRetries.Store(0)
 	relevantFormatRefused.Store(false)
 }
 
@@ -364,6 +374,9 @@ func runExtractRelevant(cmd *cobra.Command, args []string) error {
 	result.Model, result.BytesSent = modelUse(config.Model)
 	if calls := llmCalls.Load(); calls > 0 {
 		result.ModelCalls = &calls
+	}
+	if retries := llmRetries.Load(); retries > 0 {
+		result.Retries = &retries
 	}
 	var cuts []string
 	if len(result.chunkCuts) > 0 {
@@ -1021,7 +1034,7 @@ func sendRelevantPrompt(ctx context.Context, client *llmapi.LLMClient, systemPro
 // request written reached the model and may cost, even when it fails with a
 // status or times out, and a retry sends the prompt again; one that never
 // connected did not, so a model that was never reached is not reported as
-// used.
+// used. Every request written after the first is added to retries.
 func sendRelevantRequest(ctx context.Context, client *llmapi.LLMClient, messages []llmapi.Message, format *llmapi.ResponseFormat, timeout int) (string, int64, error) {
 	callCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
@@ -1034,7 +1047,11 @@ func sendRelevantRequest(ctx context.Context, client *llmapi.LLMClient, messages
 		},
 	})
 	answer, err := client.CompleteMessagesWithFormat(callCtx, messages, format)
-	return answer, sent.Load(), err
+	n := sent.Load()
+	if n > 1 {
+		llmRetries.Add(n - 1)
+	}
+	return answer, n, err
 }
 
 // countRelevantCalls adds n requests of promptBytes each to model_calls and
@@ -1113,6 +1130,7 @@ func outputExtractResult(cmd *cobra.Command, result ExtractRelevantResult) error
 			M:    result.Model,
 			BS:   result.BytesSent,
 			MC:   result.ModelCalls,
+			RT:   result.Retries,
 			Tr:   result.Truncated,
 			SK:   result.Skipped,
 			IO:   result.InvalidOutput,
@@ -1217,12 +1235,16 @@ func extractRelevantHelp(result ExtractRelevantResult) []string {
 
 // costLine renders the run's model cost as one line for the text output,
 // stdout and -o alike, or "" when no model call was made, so a run that never
-// reached a model claims no cost.
+// reached a model claims no cost. Retries follow only when there were some.
 func costLine(result ExtractRelevantResult) string {
 	if result.ModelCalls == nil || result.BytesSent == nil {
 		return ""
 	}
-	return fmt.Sprintf("model_calls: %d, bytes_sent: %d", *result.ModelCalls, *result.BytesSent)
+	line := fmt.Sprintf("model_calls: %d, bytes_sent: %d", *result.ModelCalls, *result.BytesSent)
+	if result.Retries != nil {
+		line += fmt.Sprintf(", retries: %d", *result.Retries)
+	}
+	return line
 }
 
 // plainExtractResult renders the text output for stdout and -o alike. An error
