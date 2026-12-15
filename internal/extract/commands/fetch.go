@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/net/html/charset"
 
 	"github.com/samestrin/llm-extract-axi/v2/internal/extract/readable"
 	"github.com/samestrin/llm-extract-axi/v2/internal/support/fetch"
@@ -169,6 +170,7 @@ const (
 	fetchHelpFull   = "Run again with --full for the whole body"
 	fetchHelpOutput = "Run again with --output <file> to save the whole body to a file"
 	fetchHelpBinary = "The body is not UTF-8 text; run again with --output <file> to save its bytes"
+	fetchHelpSave   = "Run again with --output <file> to save its bytes as received"
 )
 
 func newFetchCmd() *cobra.Command {
@@ -184,6 +186,8 @@ size of the whole body in bytes, and the first 4096 bytes of the body, cut on
 a character boundary. truncated says whether the body was cut, and help[]
 says how to get the rest. A body that is not UTF-8 text (an image, a PDF) is
 never printed: body is empty and truncated is true; save it with --output.
+When a text body declares another charset, help[] names it, and for an HTML
+page adds --format markdown, which reads the page decoded.
 
   --head N   print the first N bytes of the body instead of 4096
   --full     print the whole body
@@ -494,7 +498,7 @@ func runFetch(cmd *cobra.Command, args []string) error {
 		}
 	} else {
 		out.Truncated = true
-		out.Help = []string{fetchHelpBinary}
+		out.Help = fetchHelpNotUTF8(res.ContentType, body)
 	}
 	out.Body = &text
 	return printFetchResult(w, out, fields)
@@ -591,6 +595,41 @@ func pageArticle(res *fetch.Result, out *FetchResult, body *[]byte) error {
 		out.MetaBytes = &n
 	}
 	return nil
+}
+
+// fetchHelpNotUTF8 is the help[] of a raw body that is not printed. A text
+// body that declares another charset names it -- canonical when the charset
+// package knows it, as declared (quoted) when not -- and offers --format
+// markdown, which decodes it, only for an HTML page in a charset that can be
+// decoded. Anything else (an image, a PDF, a body that declares UTF-8 and is
+// not) keeps the binary line.
+func fetchHelpNotUTF8(contentType string, body []byte) []string {
+	if !isTextType(contentType) {
+		return []string{fetchHelpBinary}
+	}
+	label, _ := declaredCharset(contentType, body)
+	if label == "" {
+		return []string{fetchHelpBinary}
+	}
+	// A label the package does not know, or one it maps to "replacement"
+	// (which decodes to nothing readable), is named as declared and gets no
+	// --format markdown step: that would fail or print U+FFFD.
+	enc, name := charset.Lookup(label)
+	if name == "utf-8" {
+		return []string{fetchHelpBinary}
+	}
+	known := enc != nil && name != "replacement"
+	if !known {
+		name = strings.TrimSpace(label)
+	}
+	ct := contentType
+	if strings.TrimSpace(ct) == "" {
+		ct = http.DetectContentType(body)
+	}
+	if known && isHTMLType(ct) {
+		return []string{fmt.Sprintf("The body is in charset %q, not UTF-8; run again with --format markdown to read the page decoded", name), fetchHelpSave}
+	}
+	return []string{fmt.Sprintf("The body is in charset %q, not UTF-8; run again with --output <file> to save its bytes as received", name)}
 }
 
 // isHTMLType reports whether contentType names an HTML page.
