@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/spf13/cobra"
@@ -132,8 +131,13 @@ type ExtractLinksResult struct {
 	M         string `json:"m,omitempty"`
 	BytesSent *int64 `json:"bytes_sent,omitempty"`
 	BS        *int64 `json:"bs,omitempty"`
-	Error     string `json:"error,omitempty"`
-	E         string `json:"e,omitempty"`
+	// Retries counts the ranking requests sent beyond the first: the
+	// client's retries of a 429 or 5xx. A failed ranking call counts its
+	// retries too, since they reached the model. Absent when none.
+	Retries *int64 `json:"retries,omitempty"`
+	RT      *int64 `json:"rt,omitempty"`
+	Error   string `json:"error,omitempty"`
+	E       string `json:"e,omitempty"`
 	// Truncated says the model ranked a cut-down input: only the first
 	// --max-links links, or a prompt cut at maxLinksPromptBytes.
 	Truncated string `json:"truncated,omitempty"`
@@ -306,6 +310,9 @@ func runExtractLinks(cmd *cobra.Command, args []string) error {
 		}
 	}
 	result.Model, result.BytesSent = modelUse(llmapi.GetAPIConfig().Model)
+	if retries := llmRetries.Load(); retries > 0 {
+		result.Retries = &retries
+	}
 	if GlobalAXIOutput {
 		result.Help = extractLinksHelp(result, cause)
 	}
@@ -742,10 +749,13 @@ Do not include any explanation or text outside the JSON.`
 	}
 
 	// Call the LLM. The bytes are counted once the call has answered, so a
-	// model that was never reached is not reported as used.
-	callCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
-	defer cancel()
-	response, err := client.CompleteWithContext(callCtx, systemPrompt, userPrompt)
+	// model that was never reached is not reported as used, and once only:
+	// a retried request is counted in retries, not bytes_sent.
+	messages := []llmapi.Message{
+		{Role: "system", Content: systemPrompt},
+		{Role: "user", Content: userPrompt},
+	}
+	response, _, err := sendRelevantRequest(ctx, client, messages, nil, timeout)
 	if err != nil {
 		return links, fmt.Errorf("LLM request failed: %w", err)
 	}
@@ -829,6 +839,7 @@ func outputExtractLinksResult(cmd *cobra.Command, result ExtractLinksResult) err
 			Msg:  result.Message,
 			M:    result.Model,
 			BS:   result.BytesSent,
+			RT:   result.Retries,
 			E:    result.Error,
 			Tr:   result.Truncated,
 			Help: result.Help,
@@ -861,8 +872,14 @@ func outputExtractLinksResult(cmd *cobra.Command, result ExtractLinksResult) err
 		if result.Truncated != "" {
 			_, _ = fmt.Fprintf(w, "Truncated: %s\n", result.Truncated)
 		}
-		if result.Model != "" {
+		switch {
+		case result.Model != "" && result.Retries != nil:
+			_, _ = fmt.Fprintf(w, "Model: %s | Bytes sent: %d | Retries: %d\n", result.Model, *result.BytesSent, *result.Retries)
+		case result.Model != "":
 			_, _ = fmt.Fprintf(w, "Model: %s | Bytes sent: %d\n", result.Model, *result.BytesSent)
+		case result.Retries != nil:
+			// A failed ranking call has no model line, but its retries cost.
+			_, _ = fmt.Fprintf(w, "Retries: %d\n", *result.Retries)
 		}
 		_, _ = fmt.Fprintln(w)
 
