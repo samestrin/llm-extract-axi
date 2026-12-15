@@ -239,6 +239,35 @@ func TestURLCommandsRefuseUnknownDeclaredCharset(t *testing.T) {
 	}
 }
 
+// Defends the unknown-label rule on an already-rendered body too: skipping
+// conversion for FlareSolverr must not skip validation of its declaration.
+func TestFlareSolverrUnknownCharsetIsAnError(t *testing.T) {
+	body := charsetPage("utf-8", `<meta charset="x-not-a-charset">`)
+	flare := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "ok",
+			"solution": map[string]any{
+				"url": "https://target.invalid/", "status": 200, "response": string(body),
+			},
+		})
+	}))
+	t.Cleanup(flare.Close)
+	t.Setenv("FETCH_MAX_RETRIES", "0")
+	code, out, _ := runCLI(t, "fetch", "https://target.invalid/", "--format", "markdown", "--via", "flaresolverr", "--flaresolverr", flare.URL)
+	if code != 1 {
+		t.Fatalf("exit %d, want 1:\n%s", code, out)
+	}
+	message, help := unknownCharsetMessage(t, "fetch", out)
+	for _, want := range []string{"x-not-a-charset", "<meta>", "flaresolverr"} {
+		if !strings.Contains(message, want) {
+			t.Errorf("message %q does not name %q", message, want)
+		}
+	}
+	if !contains(help, "Save the body as received: llm-extract fetch <url> --output <file>") {
+		t.Errorf("help = %q, want the fetch --output recovery step", help)
+	}
+}
+
 // Defends the prescan bound: a meta declaration beyond the first 1024 bytes is
 // not allowed to control conversion, so this UTF-8 page stays unchanged.
 func TestCharsetMetaAfterPrescanIsIgnored(t *testing.T) {
