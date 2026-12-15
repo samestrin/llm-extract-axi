@@ -527,6 +527,10 @@ func fetchURL(ctx context.Context, url string, timeout int, via string) (string,
 	if err != nil {
 		return "", "", err
 	}
+	res.Body, err = fetchedBodyUTF8(res)
+	if err != nil {
+		return "", res.Tier, err
+	}
 
 	// Check if it's HTML content
 	if strings.Contains(res.ContentType, "text/html") || strings.Contains(res.ContentType, "application/xhtml") {
@@ -1191,6 +1195,8 @@ func extractRelevantHelp(result ExtractRelevantResult) []string {
 	}
 	var help []string
 	switch {
+	case isUnknownCharset(result.cause):
+		help = []string{unknownCharsetHelp, usage}
 	case errors.Is(result.cause, errNoReadableText):
 		help = []string{"Open the page with a browser tool: it has no text without running JavaScript, which llm-extract does not do", usage}
 	case errors.Is(result.cause, errEmptyBody):

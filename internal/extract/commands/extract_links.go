@@ -331,6 +331,8 @@ func extractLinksHelp(result ExtractLinksResult, cause error) []string {
 	switch {
 	case result.Error != "" && isKeyProblem(cause):
 		help = []string{"Check the key configuration: OPENAI_API_KEY, or ANTHROPIC_API_KEY with OPENAI_BASE_URL; or drop --context to rank by page position without a model", usage}
+	case result.Error != "" && isUnknownCharset(cause):
+		help = []string{unknownCharsetHelp, usage}
 	// Any other ranking failure, such as a reply that is not JSON or a server
 	// error, says nothing about the key; sending the caller to fix a key that
 	// works wastes the retry.
@@ -423,6 +425,10 @@ func fetchAndExtractLinks(ctx context.Context, targetURL string, timeout int, vi
 	res, err := fetchCommandPage(ctx, targetURL, timeout, "llm-extract/1.0 (extract-links)", via)
 	if err != nil {
 		return nil, "", false, err
+	}
+	res.Body, err = fetchedBodyUTF8(res)
+	if err != nil {
+		return nil, res.Tier, false, err
 	}
 	// goquery parses any bytes, so a PDF or JSON body would read as a page with
 	// no links. A body sent with no type is sniffed, as pageMarkdown does.
