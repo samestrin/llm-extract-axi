@@ -284,7 +284,11 @@ func TestFetchNonUTF8CharsetHelp(t *testing.T) {
 		{"shift_jis text", "text/plain; charset=shift_jis", []byte("\x82\xa0\x82\xa2 plain text"), []string{only("shift_jis")}},
 		{"meta charset, no header", "", charsetPage("iso-8859-1", `<meta charset="ISO-8859-1">`), []string{markdown("windows-1252"), save}},
 		{"unknown charset html", "text/html; charset=x-not-a-charset", charsetPage("iso-8859-1", ""), []string{only("x-not-a-charset")}},
+		// iso-2022-kr maps to the replacement encoding, which decodes to
+		// U+FFFD: named as declared, with no markdown step.
+		{"replacement charset html", "text/html; charset=ISO-2022-KR", charsetPage("iso-8859-1", ""), []string{only("ISO-2022-KR")}},
 		{"png", "image/png", []byte(png), []string{fetchHelpBinary}},
+		{"text, no charset declared", "text/plain", []byte("caf\xe9"), []string{fetchHelpBinary}},
 		{"declares utf-8, is not", "text/plain; charset=utf-8", []byte("caf\xe9"), []string{fetchHelpBinary}},
 	}
 	for _, tc := range cases {
