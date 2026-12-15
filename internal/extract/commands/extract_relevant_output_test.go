@@ -3,9 +3,12 @@ package commands
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	goaxi "github.com/samestrin/go-axi"
@@ -379,5 +382,139 @@ func TestSchemaEmptyInputCarriesNoData(t *testing.T) {
 	}
 	if doc["message"] != noRelevantMessage || docNumber(doc, "total") != "0" {
 		t.Errorf("message/total = %v/%v, want the explicit zero result:\n%s", doc["message"], doc["total"], out)
+	}
+}
+
+// retriesForms is every output form retries must appear in, with the key it
+// goes by there. plain is the text cost line.
+var retriesForms = []struct {
+	name string
+	args []string
+	key  string
+}{
+	{"toon", nil, "retries"},
+	{"toon-min", []string{"--min"}, "rt"},
+	{"json", []string{"--json"}, "retries"},
+	{"json-min", []string{"--json", "--min"}, "rt"},
+	{"plain", []string{"--plain"}, ""},
+}
+
+// retriesIn reads retries from a run's stdout in the given form: the number,
+// or "" when the form carries none.
+func retriesIn(t *testing.T, out string, args []string, key string) string {
+	t.Helper()
+	if key == "" {
+		for _, line := range strings.Split(out, "\n") {
+			if strings.HasPrefix(line, "model_calls: ") {
+				if _, n, ok := strings.Cut(line, ", retries: "); ok {
+					return n
+				}
+				return ""
+			}
+		}
+		if strings.Contains(out, "retries: ") {
+			t.Errorf("retries outside the cost line:\n%s", out)
+		}
+		return ""
+	}
+	doc := schemaDoc(t, out, len(args) > 0 && args[0] == "--json")
+	if _, ok := doc[key]; !ok {
+		return ""
+	}
+	return docNumber(doc, key)
+}
+
+// rateLimitOnce answers each distinct prompt 429 the first time it arrives
+// and "a part" after that, so every call retries exactly once.
+func rateLimitOnce() func(user string) (string, int) {
+	var mu sync.Mutex
+	seen := map[string]bool{}
+	return func(user string) (string, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !seen[user] {
+			seen[user] = true
+			return "", http.StatusTooManyRequests
+		}
+		return "a part", http.StatusOK
+	}
+}
+
+// Defends epic 39 T3: a run whose model calls were retried says how many
+// requests were sent beyond the first of each call, in every output form. A
+// 429 that the client retried silently cost a request no output named;
+// model_calls counted it but did not say it was a retry.
+func TestExtractRelevantReportsRetries(t *testing.T) {
+	cases := []struct {
+		name  string
+		doc   string
+		args  []string
+		calls int64 // each map call twice, the reduce twice
+	}{
+		{"succeed after 429", "The widget costs 3 dollars.", nil, 2},
+		// Four chunks and a reduce, each refused once: five retries summed
+		// across concurrent calls.
+		{"multi-chunk concurrency", paragraphDoc(1000), []string{"--concurrency", "4"}, 10},
+	}
+	for _, tc := range cases {
+		for _, form := range retriesForms {
+			t.Run(tc.name+"/"+form.name, func(t *testing.T) {
+				rec := newMapRecorder(t, rateLimitOnce())
+				file := writeTemp(t, "doc.md", tc.doc)
+				args := append([]string{"extract-relevant", "--path", file, "--context", "c"}, tc.args...)
+				code, out, _ := runCLI(t, append(args, form.args...)...)
+				if code != 0 {
+					t.Fatalf("exit %d:\n%s", code, out)
+				}
+				if rec.calls.Load() != tc.calls {
+					t.Fatalf("%d requests, want %d", rec.calls.Load(), tc.calls)
+				}
+				want := fmt.Sprint(tc.calls / 2)
+				if got := retriesIn(t, out, form.args, form.key); got != want {
+					t.Errorf("retries = %q, want %s:\n%s", got, want, out)
+				}
+			})
+		}
+	}
+}
+
+// Defends epic 39 T3: retries is absent, not 0, when no request was retried,
+// and when no request was written at all, so a run claims no retry it did not
+// make. A failed run whose retried requests reached the model still names
+// them: they cost.
+func TestExtractRelevantRetriesAbsentWithoutARetry(t *testing.T) {
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closed.Close()
+	cases := []struct {
+		name  string
+		setup func(t *testing.T)
+		code  int
+		want  string
+	}{
+		{"no retry", func(t *testing.T) {
+			newMapRecorder(t, func(string) (string, int) { return "a part", http.StatusOK })
+		}, 0, ""},
+		{"no request written", func(t *testing.T) {
+			pointExtractRelevantAt(t, closed)
+			noRetryDelay(t)
+		}, 1, ""},
+		// The first request and three retries, all refused.
+		{"failed after retries", func(t *testing.T) { failingLLM(t, http.StatusTooManyRequests) }, 1, "3"},
+	}
+	for _, tc := range cases {
+		for _, form := range retriesForms {
+			t.Run(tc.name+"/"+form.name, func(t *testing.T) {
+				tc.setup(t)
+				file := writeTemp(t, "doc.md", "The widget costs 3 dollars.")
+				args := append([]string{"extract-relevant", "--path", file, "--context", "c"}, form.args...)
+				code, out, _ := runCLI(t, args...)
+				if code != tc.code {
+					t.Fatalf("exit %d, want %d:\n%s", code, tc.code, out)
+				}
+				if got := retriesIn(t, out, form.args, form.key); got != tc.want {
+					t.Errorf("retries = %q, want %q:\n%s", got, tc.want, out)
+				}
+			})
+		}
 	}
 }
