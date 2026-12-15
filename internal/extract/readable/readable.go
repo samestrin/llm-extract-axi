@@ -34,10 +34,20 @@ type Article struct {
 	HTML string
 }
 
-// Extract reads an HTML page and returns its main content. pageURL is the
-// page's final URL, used to make relative links absolute; it may be nil.
+// Extract reads an HTML page and returns its main content, sniffing its
+// charset. pageURL is the page's final URL, used to make relative links
+// absolute; it may be nil.
 func Extract(r io.Reader, pageURL *url.URL) (Article, error) {
-	doc, err := dom.Parse(r)
+	return extract(r, pageURL, dom.Parse)
+}
+
+// ExtractUTF8 reads an HTML page whose caller has already decoded it to UTF-8.
+func ExtractUTF8(r io.Reader, pageURL *url.URL) (Article, error) {
+	return extract(r, pageURL, dom.FastParse)
+}
+
+func extract(r io.Reader, pageURL *url.URL, parse func(io.Reader) (*html.Node, error)) (Article, error) {
+	doc, err := parse(r)
 	if err != nil {
 		return Article{}, fmt.Errorf("parse html: %w", err)
 	}

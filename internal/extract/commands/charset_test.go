@@ -117,6 +117,8 @@ func TestURLCommandsDecodeDeclaredCharsets(t *testing.T) {
 		{name: "shift_jis header", label: "shift_jis", contentType: "text/html; charset=shift_jis"},
 		{name: "meta charset without header", label: "windows-1252", meta: `<meta charset="windows-1252">`},
 		{name: "meta http-equiv without header", label: "iso-8859-1", meta: `<meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1">`},
+		{name: "http-equiv without charset before meta", label: "windows-1252", meta: `<meta http-equiv="Content-Type" content="text/html"><meta charset="windows-1252">`},
+		{name: "header overrides unknown meta", label: "iso-8859-1", contentType: "text/html; charset=iso-8859-1", meta: `<meta charset="x-not-a-charset">`},
 		{name: "UTF-8 without declaration", label: "utf-8"},
 	}
 	for _, tc := range cases {
@@ -133,6 +135,24 @@ func TestURLCommandsDecodeDeclaredCharsets(t *testing.T) {
 				assertCharsetText(t, command, out)
 			})
 		}
+	}
+}
+
+// Defends article mode's second read of the page: JSON-LD is parsed from the
+// same decoded UTF-8 bytes as the visible article, without another sniff.
+func TestFetchArticleReadsDecodedJSONLD(t *testing.T) {
+	head := `<meta charset="iso-8859-1"><script type="application/ld+json">{"@type":"Article","headline":"Café metadata","articleBody":"Metadata café body."}</script>`
+	page := serveMarkdownPage(t, "text/html; charset=iso-8859-1", charsetPage("iso-8859-1", head))
+	code, out, _ := runCLI(t, "fetch", page.url, "--format", "article", "--metadata-body", "--json")
+	if code != 0 {
+		t.Fatalf("exit %d, want 0:\n%s", code, out)
+	}
+	var got FetchResult
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("output is not JSON: %v\n%s", err, out)
+	}
+	if got.Title == nil || *got.Title != "Café metadata" || got.Body == nil || *got.Body != "Metadata café body." {
+		t.Errorf("decoded metadata is missing: %+v", got)
 	}
 }
 

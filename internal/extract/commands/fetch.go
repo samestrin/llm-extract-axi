@@ -505,6 +505,11 @@ func runFetch(cmd *cobra.Command, args []string) error {
 // fetchFailure, so its error names the next step; neither is ever an empty
 // body.
 func pageMarkdown(res *fetch.Result, format string) (readable.Article, string, error) {
+	body, err := fetchedBodyUTF8(res)
+	if err != nil {
+		return readable.Article{}, "", &fetchFailure{err: fmt.Errorf("fetch %s: %w", res.URL, err), status: res.Status, format: format}
+	}
+	res.Body = body
 	ct := res.ContentType
 	if strings.TrimSpace(ct) == "" {
 		// No type sent: the bytes decide, as a browser would.
@@ -522,7 +527,7 @@ func pageMarkdown(res *fetch.Result, format string) (readable.Article, string, e
 		pageURL = res.URL
 	}
 	base, _ := url.Parse(pageURL)
-	art, err := readable.Extract(bytes.NewReader(res.Body), base)
+	art, err := readable.ExtractUTF8(bytes.NewReader(res.Body), base)
 	if errors.Is(err, readable.ErrNoMainContent) {
 		return readable.Article{}, "", &fetchFailure{err: fmt.Errorf("fetch %s: %w", res.URL, err), status: res.Status, format: format}
 	}
@@ -556,7 +561,7 @@ func pageArticle(res *fetch.Result, out *FetchResult, body *[]byte) error {
 	if err != nil {
 		return err
 	}
-	meta, _ := readable.ArticleMetadata(bytes.NewReader(res.Body))
+	meta, _ := readable.ArticleMetadataUTF8(bytes.NewReader(res.Body))
 	out.Source = sourceVisible
 	text := md
 	if fetchMetadataBody && meta.Body != "" {
@@ -746,6 +751,8 @@ func (f *fetchFailure) Unwrap() error { return f.err }
 // Like every help[] line it names flags only, never the URL (#55).
 func (f *fetchFailure) nextStep() string {
 	switch {
+	case isUnknownCharset(f.err):
+		return unknownCharsetHelp
 	case errors.Is(f.err, errNotHTML):
 		return "Run again without --format " + f.format + " to get the body as received"
 	case errors.Is(f.err, readable.ErrNoMainContent) && f.metadataBody:

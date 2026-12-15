@@ -33,7 +33,17 @@ type Metadata struct {
 // JSON is skipped. ok is false when the page has no article block. The page
 // is decoded by its declared charset, as Extract decodes it.
 func ArticleMetadata(r io.Reader) (m Metadata, ok bool) {
-	doc, err := dom.Parse(r)
+	return articleMetadata(r, dom.Parse)
+}
+
+// ArticleMetadataUTF8 reads article metadata from a page already decoded to
+// UTF-8 by its caller.
+func ArticleMetadataUTF8(r io.Reader) (m Metadata, ok bool) {
+	return articleMetadata(r, dom.FastParse)
+}
+
+func articleMetadata(r io.Reader, parse func(io.Reader) (*html.Node, error)) (m Metadata, ok bool) {
+	doc, err := parse(r)
 	if err != nil {
 		return Metadata{}, false
 	}
