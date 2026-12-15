@@ -1744,3 +1744,134 @@ func TestExtractLinksHTMLWithNoLinksEveryOutputForm(t *testing.T) {
 		}
 	}
 }
+
+// linksRetriesIn reads retries from an extract-links run's stdout in the given
+// form: the number, or "" when the form carries none. plain is the
+// "Retries: N" part of the model line, or a line of its own when the call
+// failed and no model line is printed.
+func linksRetriesIn(t *testing.T, out string, f jsShellForm) string {
+	t.Helper()
+	if f.plain {
+		for _, line := range strings.Split(out, "\n") {
+			if _, n, ok := strings.Cut(line, "Retries: "); ok && !strings.HasPrefix(line, "    ") {
+				return n
+			}
+		}
+		return ""
+	}
+	key := "retries"
+	if f.msgKey == "msg" {
+		key = "rt"
+	}
+	doc := schemaDoc(t, out, f.asJSON)
+	if _, ok := doc[key]; !ok {
+		return ""
+	}
+	return docNumber(doc, key)
+}
+
+// linksBytesSentIn reads bytes_sent (bs under --min) from a run's stdout, or
+// "" when the form carries none.
+func linksBytesSentIn(t *testing.T, out string, f jsShellForm) string {
+	t.Helper()
+	if f.plain {
+		for _, line := range strings.Split(out, "\n") {
+			if _, rest, ok := strings.Cut(line, "Bytes sent: "); ok {
+				n, _, _ := strings.Cut(rest, " ")
+				return n
+			}
+		}
+		return ""
+	}
+	key := "bytes_sent"
+	if f.msgKey == "msg" {
+		key = "bs"
+	}
+	doc := schemaDoc(t, out, f.asJSON)
+	if _, ok := doc[key]; !ok {
+		return ""
+	}
+	return docNumber(doc, key)
+}
+
+// rankingReply answers every ranking prompt with a ranking of link 0.
+func rankingReply(string) (string, int) {
+	return `{"rankings":[{"index":0,"score":90}]}`, http.StatusOK
+}
+
+// Defends epic 39 T4: a --context ranking call the client retried says how
+// many requests were sent beyond the first, in every output form, and the
+// retried request does not add its prompt to bytes_sent a second time. A 429
+// the client retried silently cost a request no output named.
+func TestExtractLinksReportsRetries(t *testing.T) {
+	t.Setenv("FETCH_PROXY_URL", "")
+	t.Setenv("FETCH_FLARESOLVERR_URL", "")
+	for _, f := range jsShellForms {
+		t.Run(f.name, func(t *testing.T) {
+			page := smallLinksPage(t, 3)
+			limit := rateLimitOnce()
+			rec := newMapRecorder(t, func(user string) (string, int) {
+				if _, status := limit(user); status != http.StatusOK {
+					return "", status
+				}
+				return rankingReply(user)
+			})
+			args := append([]string{"extract-links", "--url", page, "--context", "c"}, f.args...)
+			code, out, _ := runCLI(t, args...)
+			if code != 0 {
+				t.Fatalf("exit %d:\n%s", code, out)
+			}
+			if rec.calls.Load() != 2 {
+				t.Fatalf("%d requests, want 2", rec.calls.Load())
+			}
+			if got := linksRetriesIn(t, out, f); got != "1" {
+				t.Errorf("retries = %q, want 1:\n%s", got, out)
+			}
+			// One prompt was answered; the refused one is not in bytes_sent.
+			if got, want := linksBytesSentIn(t, out, f), fmt.Sprint(rec.bytes.Load()); got != want {
+				t.Errorf("bytes_sent = %q, want %s (one prompt):\n%s", got, want, out)
+			}
+		})
+	}
+}
+
+// Defends epic 39 T4: retries is absent, not 0, when no ranking request was
+// retried, and when no request was written at all, so a run claims no retry
+// it did not make. A failed ranking call whose retried requests reached the
+// model still names them: they cost.
+func TestExtractLinksRetriesAbsentWithoutARetry(t *testing.T) {
+	t.Setenv("FETCH_PROXY_URL", "")
+	t.Setenv("FETCH_FLARESOLVERR_URL", "")
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closed.Close()
+	cases := []struct {
+		name  string
+		setup func(t *testing.T)
+		code  int
+		want  string
+	}{
+		{"no retry", func(t *testing.T) { newMapRecorder(t, rankingReply) }, 0, ""},
+		{"no request written", func(t *testing.T) {
+			pointExtractRelevantAt(t, closed)
+			noRetryDelay(t)
+		}, 1, ""},
+		// The first request and three retries, all refused.
+		{"failed after retries", func(t *testing.T) { failingLLM(t, http.StatusTooManyRequests) }, 1, "3"},
+	}
+	for _, tc := range cases {
+		for _, f := range jsShellForms {
+			t.Run(tc.name+"/"+f.name, func(t *testing.T) {
+				page := smallLinksPage(t, 3)
+				tc.setup(t)
+				args := append([]string{"extract-links", "--url", page, "--context", "c"}, f.args...)
+				code, out, _ := runCLI(t, args...)
+				if code != tc.code {
+					t.Fatalf("exit %d, want %d:\n%s", code, tc.code, out)
+				}
+				if got := linksRetriesIn(t, out, f); got != tc.want {
+					t.Errorf("retries = %q, want %q:\n%s", got, tc.want, out)
+				}
+			})
+		}
+	}
+}
