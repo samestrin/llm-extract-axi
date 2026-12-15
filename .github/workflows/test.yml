@@ -90,10 +90,12 @@ jobs:
         run: ./scripts/coverage-gate.sh coverage.txt 80
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: failure()
+        continue-on-error: true # extra only: a failed upload must not fail the check
         with:
           name: coverage-profile
           path: coverage.txt
+          retention-days: 3
 
   build:
     needs: lint
