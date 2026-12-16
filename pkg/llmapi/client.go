@@ -173,10 +173,15 @@ func (c *LLMClient) doRequestWithRetry(ctx context.Context, req ChatRequest) (st
 		}
 
 		var apiErr *APIError
+		var badReply *badReplyError
 		if errors.As(err, &apiErr) {
 			if !isRetryable(apiErr.StatusCode) {
 				return "", err
 			}
+		} else if errors.As(err, &badReply) {
+			// A 200 reply that cannot be read is the endpoint's answer, not a
+			// network fault: re-sending bills the same broken reply again.
+			return "", err
 		} else {
 			// A timed-out attempt is never retried: for a given prompt the timeout
 			// is deterministic, and re-sending forces the backend to repeat the
@@ -335,16 +340,24 @@ func (c *LLMClient) doRequest(ctx context.Context, req ChatRequest) (string, err
 	// Parse response
 	var chatResp ChatResponse
 	if err := json.Unmarshal(body, &chatResp); err != nil {
-		return "", fmt.Errorf("failed to parse response: %w", err)
+		return "", &badReplyError{fmt.Errorf("failed to parse response: %w", err)}
 	}
 
 	// Extract content
 	if len(chatResp.Choices) == 0 {
-		return "", errors.New("no choices in response")
+		return "", &badReplyError{errors.New("no choices in response")}
 	}
 
 	return chatResp.Choices[0].Message.Content, nil
 }
+
+// badReplyError marks a 200 reply that cannot be parsed or has no choices, so
+// the retry loop fails it at once. It renders and unwraps to the error it holds.
+type badReplyError struct{ err error }
+
+func (e *badReplyError) Error() string { return e.err.Error() }
+
+func (e *badReplyError) Unwrap() error { return e.err }
 
 // newAPIError builds the error for a non-200 response body. It returns the
 // populated *APIError itself, not a fmt.Errorf wrap around it: wrapping
