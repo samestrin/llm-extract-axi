@@ -358,3 +358,13 @@ func TestLLMClient_Stream_RetryAfterStopsRetries(t *testing.T) {
 		runRetryAfterStopCase(t, true, "10", 10*time.Second, now)
 	})
 }
+
+// Defends the streaming loop failing the same way the plain loop does: the
+// final error names the status, the attempts and the last Retry-After.
+func TestLLMClient_Stream_RetriesExhaustedError(t *testing.T) {
+	for _, tc := range retriesExhaustedCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			runRetriesExhaustedCase(t, true, tc)
+		})
+	}
+}

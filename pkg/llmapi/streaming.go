@@ -89,6 +89,7 @@ func (c *LLMClient) CompleteMessagesStream(ctx context.Context, messages []Messa
 	}
 
 	var lastErr error
+	var lastRetryAfter string
 	for attempt := 0; attempt <= c.MaxRetries; attempt++ {
 		content, receivedAny, err := c.doStreamRequest(ctx, req, idleTimeout)
 		if err == nil {
@@ -110,6 +111,9 @@ func (c *LLMClient) CompleteMessagesStream(ctx context.Context, messages []Messa
 		}
 
 		lastErr = err
+		if apiErr != nil && apiErr.RetryAfter != "" {
+			lastRetryAfter = apiErr.RetryAfter
+		}
 		if attempt == c.MaxRetries {
 			break
 		}
@@ -118,7 +122,7 @@ func (c *LLMClient) CompleteMessagesStream(ctx context.Context, messages []Messa
 		}
 	}
 
-	return "", fmt.Errorf("max retries exceeded: %w", lastErr)
+	return "", retriesExhaustedErr(c.MaxRetries+1, lastErr, lastRetryAfter)
 }
 
 // doStreamRequest executes a single streaming attempt. receivedAny reports
