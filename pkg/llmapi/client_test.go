@@ -553,3 +553,73 @@ func TestRetriesExhaustedErrText(t *testing.T) {
 		t.Errorf("error chain lost the last request error: %v", got)
 	}
 }
+
+// Defends against a broken endpoint being billed four times for one call: a
+// 200 reply that cannot be parsed, or that has no choices, is the endpoint's
+// answer, not a network fault, so it fails at once with its own message and
+// the endpoint sees exactly one request.
+func TestLLMClient_BadReplyNotRetried(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{"invalid JSON", "{", "failed to parse response: unexpected end of JSON input"},
+		{"empty choices", `{"choices":[]}`, "no choices in response"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				calls++
+				mu.Unlock()
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			client := NewLLMClient("test-key", server.URL, "test-model")
+			sleeps := 0
+			client.sleep = func(_ context.Context, _ time.Duration) error {
+				sleeps++
+				return nil
+			}
+
+			_, err := client.CompleteMessages(t.Context(), []Message{{Role: "user", Content: "hi"}})
+			if err == nil {
+				t.Fatal("request succeeded, want failure for a broken reply")
+			}
+			if err.Error() != tc.wantErr {
+				t.Errorf("error = %q, want %q", err.Error(), tc.wantErr)
+			}
+			mu.Lock()
+			gotCalls := calls
+			mu.Unlock()
+			if gotCalls != 1 {
+				t.Errorf("server invoked %d times, want exactly 1 (a broken 200 reply must not be retried)", gotCalls)
+			}
+			if sleeps != 0 {
+				t.Errorf("retry wait ran %d times, want 0", sleeps)
+			}
+		})
+	}
+}
+
+// Defends the parse error's cause surviving the no-retry marker: a caller
+// can still reach the *json.SyntaxError behind "failed to parse response".
+func TestLLMClient_BadReplyKeepsCause(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("not json"))
+	}))
+	defer server.Close()
+
+	client := NewLLMClient("test-key", server.URL, "test-model")
+	client.sleep = func(_ context.Context, _ time.Duration) error { return nil }
+
+	_, err := client.CompleteMessages(t.Context(), []Message{{Role: "user", Content: "hi"}})
+	var syntaxErr *json.SyntaxError
+	if !errors.As(err, &syntaxErr) {
+		t.Errorf("errors.As did not find the *json.SyntaxError: %v", err)
+	}
+}
