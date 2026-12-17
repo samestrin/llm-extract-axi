@@ -628,6 +628,13 @@ func TestRetriesExhaustedErrText(t *testing.T) {
 	if !errors.Is(got, netErr) {
 		t.Errorf("error chain lost the last request error: %v", got)
 	}
+	got = retriesExhaustedErr(4, netErr, "2")
+	if want := `max retries exceeded after 4 attempts (last Retry-After "2"): request failed: connection refused`; got.Error() != want {
+		t.Errorf("error = %q, want %q", got, want)
+	}
+	if !errors.Is(got, netErr) {
+		t.Errorf("error chain lost the last request error: %v", got)
+	}
 }
 
 // Defends against a broken endpoint being billed four times for one call: a
