@@ -259,6 +259,65 @@ func TestURLCommandsRefuseUnknownDeclaredCharset(t *testing.T) {
 	}
 }
 
+// Defends the refusal order for binary bodies: a PDF's charset declaration is
+// irrelevant, so all three URL readers reach their usual not-HTML or not-text
+// error instead of misreporting an unknown charset.
+func TestURLCommandsRefuseNonTextBeforeCharsetLookup(t *testing.T) {
+	declarations := []struct {
+		name        string
+		contentType string
+		body        string
+	}{
+		{name: "header", contentType: "application/pdf; charset=foo", body: "%PDF-1.7\n"},
+		{name: "meta", contentType: "application/pdf", body: "%PDF-1.7\n<meta charset=\"foo\">"},
+	}
+	for _, declaration := range declarations {
+		for _, command := range []string{"fetch", "extract-links", "extract-relevant"} {
+			t.Run(declaration.name+"/"+command, func(t *testing.T) {
+				t.Setenv("FETCH_MAX_RETRIES", "0")
+				t.Setenv("FETCH_PROXY_URL", "")
+				t.Setenv("FETCH_FLARESOLVERR_URL", "")
+				page := serveMarkdownPage(t, declaration.contentType, []byte(declaration.body))
+				var modelCalls atomic.Int64
+				var args []string
+				switch command {
+				case "fetch":
+					args = []string{"fetch", page.url, "--format", "markdown"}
+				case "extract-links":
+					args = []string{"extract-links", "--url", page.url}
+				case "extract-relevant":
+					pointExtractRelevantAt(t, fakeLLM(t, func(string) string {
+						modelCalls.Add(1)
+						return "must not be called"
+					}))
+					args = []string{"extract-relevant", "--path", page.url, "--context", "text"}
+				}
+				code, out, stderr := runCLI(t, args...)
+				if code != 1 || stderr != "" {
+					t.Fatalf("exit %d, stderr %q; want exit 1 and empty stderr:\n%s", code, stderr, out)
+				}
+				message, _ := unknownCharsetMessage(t, command, out)
+				wantRefusal := errNotHTML.Error()
+				if command == "extract-links" {
+					wantRefusal = errNotHTMLLinks.Error()
+				}
+				if command == "extract-relevant" {
+					wantRefusal = errNotTextBody.Error()
+				}
+				if !strings.Contains(message, wantRefusal) || !strings.Contains(message, declaration.contentType) {
+					t.Errorf("message = %q, want the %s refusal naming %q", message, wantRefusal, declaration.contentType)
+				}
+				if strings.Contains(message, "unknown charset") {
+					t.Errorf("binary body was misreported as a charset error: %q", message)
+				}
+				if modelCalls.Load() != 0 {
+					t.Errorf("refused PDF reached the model %d time(s)", modelCalls.Load())
+				}
+			})
+		}
+	}
+}
+
 // Defends the unknown-label rule on an already-rendered body too: skipping
 // conversion for FlareSolverr must not skip validation of its declaration.
 func TestFlareSolverrUnknownCharsetIsAnError(t *testing.T) {
