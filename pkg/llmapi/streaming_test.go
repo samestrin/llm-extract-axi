@@ -368,3 +368,9 @@ func TestLLMClient_Stream_RetriesExhaustedError(t *testing.T) {
 		})
 	}
 }
+
+// Defends the streaming loop naming the last Retry-After the same way the
+// plain loop does when the final attempt is a connection reset.
+func TestLLMClient_Stream_RetriesExhausted_RetryAfterThenReset(t *testing.T) {
+	runRetryAfterThenResetCase(t, true)
+}

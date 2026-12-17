@@ -382,11 +382,15 @@ func (e *APIError) Error() string {
 // retriesExhaustedErr is the error for a call that used every retry. It names
 // how many requests were sent, the final status and the last Retry-After the
 // endpoint gave on any attempt (omitted when it gave none), and wraps lastErr
-// so errors.As still finds the *APIError.
+// so errors.As still finds the *APIError. A final transport error has no
+// status, but an earlier attempt's Retry-After is still named.
 func retriesExhaustedErr(attempts int, lastErr error, lastRetryAfter string) error {
 	var apiErr *APIError
 	if !errors.As(lastErr, &apiErr) {
-		return fmt.Errorf("max retries exceeded after %d attempts: %w", attempts, lastErr)
+		if lastRetryAfter == "" {
+			return fmt.Errorf("max retries exceeded after %d attempts: %w", attempts, lastErr)
+		}
+		return fmt.Errorf("max retries exceeded after %d attempts (last Retry-After %q): %w", attempts, lastRetryAfter, lastErr)
 	}
 	if lastRetryAfter == "" {
 		return fmt.Errorf("max retries exceeded after %d attempts (status %d): %w", attempts, apiErr.StatusCode, lastErr)

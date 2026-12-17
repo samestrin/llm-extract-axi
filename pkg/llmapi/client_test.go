@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -586,6 +587,81 @@ func TestLLMClient_RetriesExhaustedError(t *testing.T) {
 	}
 }
 
+// runRetryAfterThenResetCase answers the first request 429 with Retry-After
+// "2" and resets every later connection, so the final attempt is a transport
+// error that carries no status.
+func runRetryAfterThenResetCase(t *testing.T, streaming bool) {
+	t.Helper()
+	var mu sync.Mutex
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("server does not support hijacking")
+			return
+		}
+		conn, _, _ := hj.Hijack()
+		_ = conn.Close()
+	}))
+	defer server.Close()
+
+	client := NewLLMClient("test-key", server.URL, "test-model")
+	sleeps := 0
+	client.sleep = func(_ context.Context, _ time.Duration) error {
+		sleeps++
+		return nil
+	}
+
+	var err error
+	if streaming {
+		_, err = client.CompleteMessagesStream(t.Context(), []Message{{Role: "user", Content: "hi"}}, time.Second)
+	} else {
+		_, err = client.CompleteMessages(t.Context(), []Message{{Role: "user", Content: "hi"}})
+	}
+	if err == nil {
+		t.Fatal("request succeeded, want failure after retries")
+	}
+
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		t.Fatalf("errors.As did not find the final *url.Error: %v", err)
+	}
+	if !errors.Is(err, urlErr) {
+		t.Errorf("errors.Is did not find the final cause %v in %v", urlErr, err)
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		t.Errorf("errors.As found an *APIError (status %d), but the final attempt was a transport error", apiErr.StatusCode)
+	}
+	want := `max retries exceeded after 4 attempts (last Retry-After "2"): request failed: ` + urlErr.Error()
+	if err.Error() != want {
+		t.Errorf("error = %q\nwant    %q", err.Error(), want)
+	}
+
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 4 || sleeps != 3 {
+		t.Errorf("server invoked %d times with %d waits, want 4 and 3", gotCalls, sleeps)
+	}
+}
+
+// Defends a failed run telling the truth about the endpoint: a 429 that sent
+// Retry-After followed by connection resets still names that Retry-After,
+// instead of dropping it because the last attempt had no status.
+func TestLLMClient_RetriesExhausted_RetryAfterThenReset(t *testing.T) {
+	runRetryAfterThenResetCase(t, false)
+}
+
 // Defends the attempt count against an off-by-one and the Retry-After part
 // against reporting a stale value: the header is the last one seen across
 // attempts even when the final response sent none, and a non-API final error
@@ -599,6 +675,13 @@ func TestRetriesExhaustedErrText(t *testing.T) {
 	netErr := errors.New("request failed: connection refused")
 	got := retriesExhaustedErr(4, netErr, "")
 	if want := "max retries exceeded after 4 attempts: request failed: connection refused"; got.Error() != want {
+		t.Errorf("error = %q, want %q", got, want)
+	}
+	if !errors.Is(got, netErr) {
+		t.Errorf("error chain lost the last request error: %v", got)
+	}
+	got = retriesExhaustedErr(4, netErr, "2")
+	if want := `max retries exceeded after 4 attempts (last Retry-After "2"): request failed: connection refused`; got.Error() != want {
 		t.Errorf("error = %q, want %q", got, want)
 	}
 	if !errors.Is(got, netErr) {
