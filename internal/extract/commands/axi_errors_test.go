@@ -64,6 +64,38 @@ func contains(list []string, want string) bool {
 	return false
 }
 
+// countHTTP404 counts how many times the 404 error's status text appears in
+// s. It counts "HTTP 404", not the digits "404": a test server's random port
+// can contain the digits (127.0.0.1:40497), which made the digit count flake
+// with the port instead of measuring how many times the error was printed.
+// The status text carries letters, so no port can ever contain it.
+func countHTTP404(s string) int {
+	return strings.Count(s, "HTTP 404")
+}
+
+// Defends the counter itself: if the checks below ever go back to counting the
+// digits "404", this test goes red -- output whose 404 digits sit only in a
+// port must count zero error lines, one real "HTTP 404" line counts 1 however
+// the port is numbered, and a doubled error line counts 2.
+func TestCountHTTP404CountsTheErrorLineNotTheDigits(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want int
+	}{
+		{"digits only in the port", "GET http://127.0.0.1:40497/missing", 0},
+		{"one error line, port contains 404", "fetch failed: direct tier: HTTP 404 (http://127.0.0.1:40497/missing)", 1},
+		{"doubled error line", "direct tier: HTTP 404\ndirect tier: HTTP 404", 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := countHTTP404(tc.in); got != tc.want {
+				t.Errorf("countHTTP404(%q) = %d, want %d", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
 // countingServer counts the requests it gets, so a test can prove a rejected
 // invocation reached no dependency.
 func countingServer(t *testing.T, status int) (string, *atomic.Int32) {
@@ -164,7 +196,10 @@ func TestAXIExtractRelevantOutputFileFailureStillPrintsError(t *testing.T) {
 	if n := strings.Count(stdout, "error: true"); n != 1 {
 		t.Errorf("stdout holds %d error documents, want 1:\n%s", n, stdout)
 	}
-	if n := strings.Count(stdout, "404"); n != 1 {
+	// Count the status text, not the digits: the output can legitimately carry
+	// a URL whose port contains "404" (127.0.0.1:40497), and counting digits
+	// flaked with the server's random port instead of measuring the prints.
+	if n := countHTTP404(stdout); n != 1 {
 		t.Errorf("the error is printed %d times, want 1:\n%s", n, stdout)
 	}
 }
@@ -235,7 +270,9 @@ func TestAXIReportedResultErrorIsPrintedOnce(t *testing.T) {
 	if msg, _ := doc["error"].(string); !strings.Contains(msg, "direct tier: HTTP 404") {
 		t.Errorf("the result does not carry the tier and the 404:\n%s", stdout)
 	}
-	if strings.Count(stdout, "404") != 1 {
+	// Count the status text, not the digits: a URL in the output can carry a
+	// port containing "404" without the error being printed twice.
+	if countHTTP404(stdout) != 1 {
 		t.Errorf("the error is printed more than once:\n%s", stdout)
 	}
 }

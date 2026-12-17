@@ -129,34 +129,86 @@ func TestLLMClient_Complete_Timeout(t *testing.T) {
 	}
 }
 
+// Defends the contract a broken 200 reply fails at once, not after a real-time
+// retry budget: the injected fake sleep records every retry wait, so a test
+// that only asserted "an error came back" would pass while the client waited
+// through MaxRetries x RetryDelay in real time. Asserting 0 sleeps, the exact
+// final error text and one server hit keeps this test under 1s and makes a
+// regression that waits in real time fail on the call-count assertion.
 func TestLLMClient_Complete_InvalidJSON(t *testing.T) {
-	// Create mock server that returns invalid JSON
+	var mu sync.Mutex
+	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
 		_, _ = w.Write([]byte("not json"))
 	}))
 	defer server.Close()
 
 	client := NewLLMClient("test-key", server.URL, "test-model")
-	_, err := client.Complete("Test prompt", 10*time.Second)
+	sleeps := 0
+	client.sleep = func(_ context.Context, _ time.Duration) error {
+		sleeps++
+		return nil
+	}
 
+	_, err := client.Complete("Test prompt", 10*time.Second)
 	if err == nil {
-		t.Error("expected error for invalid JSON response")
+		t.Fatal("request succeeded, want failure for invalid JSON response")
+	}
+	if want := "failed to parse response: invalid character 'o' in literal null (expecting 'u')"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+	if sleeps != 0 {
+		t.Errorf("retry wait ran %d times, want 0 (a broken 200 reply must not be retried)", sleeps)
+	}
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Errorf("server invoked %d times, want exactly 1", gotCalls)
 	}
 }
 
+// Defends the same fail-at-once contract for a 200 reply with no choices: the
+// final error text names the empty choices array, the injected fake sleep is
+// never called, and the server sees exactly one request, so a regression that
+// waits in real time or retries the reply fails this test's bounds.
 func TestLLMClient_Complete_EmptyResponse(t *testing.T) {
-	// Create mock server that returns empty choices
+	var mu sync.Mutex
+	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
 		resp := ChatResponse{Choices: []Choice{}}
 		_ = json.NewEncoder(w).Encode(resp)
 	}))
 	defer server.Close()
 
 	client := NewLLMClient("test-key", server.URL, "test-model")
-	_, err := client.Complete("Test prompt", 10*time.Second)
+	sleeps := 0
+	client.sleep = func(_ context.Context, _ time.Duration) error {
+		sleeps++
+		return nil
+	}
 
+	_, err := client.Complete("Test prompt", 10*time.Second)
 	if err == nil {
-		t.Error("expected error for empty choices")
+		t.Fatal("request succeeded, want failure for empty choices")
+	}
+	if want := "no choices in response"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+	if sleeps != 0 {
+		t.Errorf("retry wait ran %d times, want 0 (a broken 200 reply must not be retried)", sleeps)
+	}
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Errorf("server invoked %d times, want exactly 1", gotCalls)
 	}
 }
 
