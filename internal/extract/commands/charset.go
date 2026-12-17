@@ -33,10 +33,15 @@ func isUnknownCharset(err error) bool {
 	return errors.As(err, &unknown)
 }
 
-// fetchedBodyUTF8 decodes a fetched body from its declared charset. A missing
-// declaration means no conversion; an unknown one is an error rather than a
-// guess. FlareSolverr returns a Go string, so its body is already UTF-8.
+// fetchedBodyUTF8 decodes a fetched text or HTML body from its declared
+// charset. Other content types keep their bytes for the caller's content-type
+// refusal. A missing declaration means no conversion; an unknown one is an
+// error rather than a guess. FlareSolverr returns a Go string, so its body is
+// already UTF-8.
 func fetchedBodyUTF8(res *fetch.Result) ([]byte, error) {
+	if !isTextType(res.ContentType) {
+		return res.Body, nil
+	}
 	label, where := declaredCharset(res.ContentType, res.Body)
 	if label == "" {
 		return res.Body, nil

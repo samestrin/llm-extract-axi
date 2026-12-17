@@ -297,14 +297,17 @@ func TestURLCommandsRefuseNonTextBeforeCharsetLookup(t *testing.T) {
 					t.Fatalf("exit %d, stderr %q; want exit 1 and empty stderr:\n%s", code, stderr, out)
 				}
 				message, _ := unknownCharsetMessage(t, command, out)
-				wantRefusal := "not HTML"
+				wantRefusal := errNotHTML.Error()
+				if command == "extract-links" {
+					wantRefusal = errNotHTMLLinks.Error()
+				}
 				if command == "extract-relevant" {
-					wantRefusal = "not text"
+					wantRefusal = errNotTextBody.Error()
 				}
 				if !strings.Contains(message, wantRefusal) || !strings.Contains(message, declaration.contentType) {
 					t.Errorf("message = %q, want the %s refusal naming %q", message, wantRefusal, declaration.contentType)
 				}
-				if strings.Contains(message, "unknown charset") || strings.Contains(message, "foo") {
+				if strings.Contains(message, "unknown charset") {
 					t.Errorf("binary body was misreported as a charset error: %q", message)
 				}
 				if modelCalls.Load() != 0 {
