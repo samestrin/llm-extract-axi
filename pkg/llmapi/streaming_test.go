@@ -374,3 +374,92 @@ func TestLLMClient_Stream_RetriesExhaustedError(t *testing.T) {
 func TestLLMClient_Stream_RetriesExhausted_RetryAfterThenReset(t *testing.T) {
 	runRetryAfterThenResetCase(t, true)
 }
+
+func TestCompleteMessagesStreamReplyReturnsFinishReason(t *testing.T) {
+	// Defends the SSE path handing back the last non-empty finish_reason. The
+	// reason arrives on the final content chunk, so a reader that kept only
+	// deltas reported a cut-off stream as a finished one.
+	for _, tc := range finishReasonCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				flusher := sseHandler(t, w)
+				_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"part one "},"finish_reason":null}]}`+"\n\n")
+				_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"part two"}`+tc.field+`}]}`+"\n\n")
+				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+				flusher.Flush()
+			}))
+			defer server.Close()
+
+			client := NewLLMClient("test-key", server.URL, "test-model")
+			reply, err := client.CompleteMessagesStreamReply(t.Context(), []Message{{Role: "user", Content: "hi"}}, 5*time.Second)
+			if err != nil {
+				t.Fatalf("CompleteMessagesStreamReply failed: %v", err)
+			}
+			if reply.Content != "part one part two" {
+				t.Errorf("Content = %q, want %q", reply.Content, "part one part two")
+			}
+			if reply.FinishReason != tc.want {
+				t.Errorf("FinishReason = %q, want %q", reply.FinishReason, tc.want)
+			}
+		})
+	}
+}
+
+func TestCompleteMessagesStreamReplyKeepsLastNonEmptyFinishReason(t *testing.T) {
+	// Defends "last non-empty": some providers send the reason on its own
+	// chunk and then a usage-only chunk with no choices or a null reason. A
+	// reader that overwrote on every chunk lost "length" to that trailer, and
+	// a stream that ends without [DONE] must keep it too.
+	for _, done := range []bool{true, false} {
+		t.Run(fmt.Sprintf("done=%v", done), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				flusher := sseHandler(t, w)
+				_, _ = fmt.Fprint(w, sseChunkBody("cut"))
+				_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{},"finish_reason":"length"}]}`+"\n\n")
+				_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{},"finish_reason":null}]}`+"\n\n")
+				_, _ = fmt.Fprint(w, `data: {"choices":[],"usage":{"completion_tokens":5}}`+"\n\n")
+				if done {
+					_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+				}
+				flusher.Flush()
+			}))
+			defer server.Close()
+
+			client := NewLLMClient("test-key", server.URL, "test-model")
+			reply, err := client.CompleteMessagesStreamReply(t.Context(), []Message{{Role: "user", Content: "hi"}}, 5*time.Second)
+			if err != nil {
+				t.Fatalf("CompleteMessagesStreamReply failed: %v", err)
+			}
+			if reply.Content != "cut" || reply.FinishReason != "length" {
+				t.Errorf("reply = %+v, want content \"cut\" and reason \"length\"", reply)
+			}
+		})
+	}
+}
+
+func TestCompleteMessagesStreamReplyPlainJSONFallbackReturnsFinishReason(t *testing.T) {
+	// Defends the plain-JSON fallback: a gateway that ignores stream:true
+	// answers with a whole completion, and its finish_reason must come back
+	// exactly as it would on the plain path.
+	for _, tc := range finishReasonCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, plainReplyBody("non-streamed", tc.field))
+			}))
+			defer server.Close()
+
+			client := NewLLMClient("test-key", server.URL, "test-model")
+			reply, err := client.CompleteMessagesStreamReply(t.Context(), []Message{{Role: "user", Content: "hi"}}, 5*time.Second)
+			if err != nil {
+				t.Fatalf("CompleteMessagesStreamReply failed: %v", err)
+			}
+			if reply.Content != "non-streamed" {
+				t.Errorf("Content = %q, want %q", reply.Content, "non-streamed")
+			}
+			if reply.FinishReason != tc.want {
+				t.Errorf("FinishReason = %q, want %q", reply.FinishReason, tc.want)
+			}
+		})
+	}
+}

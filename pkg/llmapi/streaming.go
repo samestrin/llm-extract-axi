@@ -77,6 +77,14 @@ func idleRemaining(lastActivity time.Time, idle time.Duration, now time.Time) ti
 // content has been received (re-sending would force the backend to repeat
 // the full prefill).
 func (c *LLMClient) CompleteMessagesStream(ctx context.Context, messages []Message, idleTimeout time.Duration) (string, error) {
+	reply, err := c.CompleteMessagesStreamReply(ctx, messages, idleTimeout)
+	return reply.Content, err
+}
+
+// CompleteMessagesStreamReply is CompleteMessagesStream returning the reply's
+// finish reason beside its content: the last non-empty finish_reason of the
+// stream, or the choice's own on a plain JSON reply.
+func (c *LLMClient) CompleteMessagesStreamReply(ctx context.Context, messages []Message, idleTimeout time.Duration) (Reply, error) {
 	if idleTimeout <= 0 {
 		idleTimeout = DefaultStreamIdleTimeout
 	}
@@ -91,22 +99,22 @@ func (c *LLMClient) CompleteMessagesStream(ctx context.Context, messages []Messa
 	var lastErr error
 	var lastRetryAfter string
 	for attempt := 0; attempt <= c.MaxRetries; attempt++ {
-		content, receivedAny, err := c.doStreamRequest(ctx, req, idleTimeout)
+		reply, receivedAny, err := c.doStreamRequest(ctx, req, idleTimeout)
 		if err == nil {
-			return content, nil
+			return reply, nil
 		}
 
 		var apiErr *APIError
 		if errors.As(err, &apiErr) {
 			if !isRetryable(apiErr.StatusCode) {
-				return "", err
+				return Reply{}, err
 			}
 		} else {
 			if isTimeoutErr(err) {
-				return "", err
+				return Reply{}, err
 			}
 			if receivedAny {
-				return "", err
+				return Reply{}, err
 			}
 		}
 
@@ -118,20 +126,20 @@ func (c *LLMClient) CompleteMessagesStream(ctx context.Context, messages []Messa
 			break
 		}
 		if waitErr := c.waitForRetry(ctx, attempt, err); waitErr != nil {
-			return "", waitErr
+			return Reply{}, waitErr
 		}
 	}
 
-	return "", retriesExhaustedErr(c.MaxRetries+1, lastErr, lastRetryAfter)
+	return Reply{}, retriesExhaustedErr(c.MaxRetries+1, lastErr, lastRetryAfter)
 }
 
 // doStreamRequest executes a single streaming attempt. receivedAny reports
 // whether any response bytes arrived, so the caller can avoid retrying a
 // partially-consumed stream.
-func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTimeout time.Duration) (content string, receivedAny bool, err error) {
+func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTimeout time.Duration) (reply Reply, receivedAny bool, err error) {
 	reqBody, err := json.Marshal(req)
 	if err != nil {
-		return "", false, fmt.Errorf("failed to marshal request: %w", err)
+		return Reply{}, false, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	// The watchdog cancels the request when the stream goes quiet for
@@ -167,7 +175,7 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 	url := c.BaseURL + "/chat/completions"
 	httpReq, err := http.NewRequestWithContext(streamCtx, "POST", url, bytes.NewReader(reqBody))
 	if err != nil {
-		return "", false, fmt.Errorf("failed to create request: %w", redactErr(err))
+		return Reply{}, false, fmt.Errorf("failed to create request: %w", redactErr(err))
 	}
 
 	httpReq.Header.Set("Content-Type", "application/json")
@@ -176,7 +184,7 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 
 	resp, err := c.HTTPClient.Do(httpReq)
 	if err != nil {
-		return "", false, wrapIdle(fmt.Errorf("request failed: %w", redactErr(err)))
+		return Reply{}, false, wrapIdle(fmt.Errorf("request failed: %w", redactErr(err)))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	// Headers arriving is activity too, so stamp it before re-arming.
@@ -185,7 +193,7 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return "", false, newAPIError(resp.StatusCode, body, resp.Header.Get("Retry-After"))
+		return Reply{}, false, newAPIError(resp.StatusCode, body, resp.Header.Get("Retry-After"))
 	}
 
 	// Liveness is byte-level: every received chunk of the body re-arms the
@@ -198,19 +206,23 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 	if !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
 		body, err := io.ReadAll(body)
 		if err != nil {
-			return "", true, wrapIdle(fmt.Errorf("failed to read response: %w", err))
+			return Reply{}, true, wrapIdle(fmt.Errorf("failed to read response: %w", err))
 		}
 		var chatResp ChatResponse
 		if err := json.Unmarshal(body, &chatResp); err != nil {
-			return "", true, fmt.Errorf("failed to parse response: %w", err)
+			return Reply{}, true, fmt.Errorf("failed to parse response: %w", err)
 		}
 		if len(chatResp.Choices) == 0 {
-			return "", true, errors.New("no choices in response")
+			return Reply{}, true, errors.New("no choices in response")
 		}
-		return chatResp.Choices[0].Message.Content, true, nil
+		return chatResp.Choices[0].reply(), true, nil
 	}
 
 	var sb strings.Builder
+	// finishReason is the last non-empty finish_reason seen: providers send it
+	// on the final content chunk or one of its own, and may follow it with a
+	// trailer whose reason is null.
+	var finishReason string
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxStreamLineSize)
 
@@ -237,17 +249,20 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 		}
 		if len(chunk.Choices) > 0 {
 			sb.WriteString(chunk.Choices[0].Delta.Content)
+			if reason := chunk.Choices[0].FinishReason; reason != "" {
+				finishReason = reason
+			}
 		}
 		return false, nil
 	}
 
 	// assembled is the [DONE] result. A terminated stream with zero content is a
 	// silently-empty review, so it fails loudly.
-	assembled := func() (string, bool, error) {
+	assembled := func() (Reply, bool, error) {
 		if sb.Len() == 0 {
-			return "", true, errors.New("no content in stream")
+			return Reply{}, true, errors.New("no content in stream")
 		}
-		return sb.String(), true, nil
+		return Reply{Content: sb.String(), FinishReason: finishReason}, true, nil
 	}
 
 	for scanner.Scan() {
@@ -257,7 +272,7 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 		if line == "" {
 			done, err := dispatchEvent()
 			if err != nil {
-				return "", receivedAny, err
+				return Reply{}, receivedAny, err
 			}
 			if done {
 				return assembled()
@@ -275,14 +290,14 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 	}
 
 	if err := scanner.Err(); err != nil {
-		return "", receivedAny, wrapIdle(fmt.Errorf("stream read failed: %w", err))
+		return Reply{}, receivedAny, wrapIdle(fmt.Errorf("stream read failed: %w", err))
 	}
 
 	// A stream that ends without a trailing blank line still holds one event;
 	// dispatch it rather than dropping it.
 	done, err := dispatchEvent()
 	if err != nil {
-		return "", receivedAny, err
+		return Reply{}, receivedAny, err
 	}
 	if done {
 		return assembled()
@@ -290,7 +305,7 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 
 	// Stream closed without [DONE]; accept assembled content if any arrived.
 	if sb.Len() == 0 {
-		return "", receivedAny, errors.New("no content in stream")
+		return Reply{}, receivedAny, errors.New("no content in stream")
 	}
-	return sb.String(), true, nil
+	return Reply{Content: sb.String(), FinishReason: finishReason}, true, nil
 }

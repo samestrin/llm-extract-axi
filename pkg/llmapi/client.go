@@ -98,6 +98,11 @@ type Choice struct {
 	FinishReason string  `json:"finish_reason"`
 }
 
+// reply is the choice's content and finish reason.
+func (ch Choice) reply() Reply {
+	return Reply{Content: ch.Message.Content, FinishReason: ch.FinishReason}
+}
+
 // ChatResponse represents a chat completion response.
 type ChatResponse struct {
 	ID      string   `json:"id"`
@@ -151,6 +156,21 @@ func (c *LLMClient) CompleteMessages(ctx context.Context, messages []Message) (s
 // CompleteMessagesWithFormat sends a chat completion request with custom
 // messages and, when format is not nil, a response_format.
 func (c *LLMClient) CompleteMessagesWithFormat(ctx context.Context, messages []Message, format *ResponseFormat) (string, error) {
+	reply, err := c.CompleteMessagesReply(ctx, messages, format)
+	return reply.Content, err
+}
+
+// Reply is a model's answer and the finish_reason the endpoint gave for it.
+// FinishReason "length" means the model stopped at its output limit, so
+// Content is cut off; an endpoint that sends no reason leaves it empty.
+type Reply struct {
+	Content      string
+	FinishReason string
+}
+
+// CompleteMessagesReply is CompleteMessagesWithFormat returning the reply's
+// finish reason beside its content.
+func (c *LLMClient) CompleteMessagesReply(ctx context.Context, messages []Message, format *ResponseFormat) (Reply, error) {
 	req := ChatRequest{
 		Model:          c.Model,
 		Messages:       messages,
@@ -162,7 +182,7 @@ func (c *LLMClient) CompleteMessagesWithFormat(ctx context.Context, messages []M
 }
 
 // doRequestWithRetry executes the API request with retry logic for transient errors.
-func (c *LLMClient) doRequestWithRetry(ctx context.Context, req ChatRequest) (string, error) {
+func (c *LLMClient) doRequestWithRetry(ctx context.Context, req ChatRequest) (Reply, error) {
 	var lastErr error
 	var lastRetryAfter string
 
@@ -176,18 +196,18 @@ func (c *LLMClient) doRequestWithRetry(ctx context.Context, req ChatRequest) (st
 		var badReply *badReplyError
 		if errors.As(err, &apiErr) {
 			if !isRetryable(apiErr.StatusCode) {
-				return "", err
+				return Reply{}, err
 			}
 		} else if errors.As(err, &badReply) {
 			// A 200 reply that cannot be read is the endpoint's answer, not a
 			// network fault: re-sending bills the same broken reply again.
-			return "", err
+			return Reply{}, err
 		} else {
 			// A timed-out attempt is never retried: for a given prompt the timeout
 			// is deterministic, and re-sending forces the backend to repeat the
 			// entire prefill for zero benefit.
 			if isTimeoutErr(err) {
-				return "", err
+				return Reply{}, err
 			}
 			// Other network errors (connection refused/reset, DNS) are retryable.
 		}
@@ -200,11 +220,11 @@ func (c *LLMClient) doRequestWithRetry(ctx context.Context, req ChatRequest) (st
 			break
 		}
 		if waitErr := c.waitForRetry(ctx, attempt, err); waitErr != nil {
-			return "", waitErr
+			return Reply{}, waitErr
 		}
 	}
 
-	return "", retriesExhaustedErr(c.MaxRetries+1, lastErr, lastRetryAfter)
+	return Reply{}, retriesExhaustedErr(c.MaxRetries+1, lastErr, lastRetryAfter)
 }
 
 const maxRetryAfter = 30 * time.Second
@@ -303,17 +323,17 @@ func isRetryable(statusCode int) bool {
 }
 
 // doRequest executes a single API request.
-func (c *LLMClient) doRequest(ctx context.Context, req ChatRequest) (string, error) {
+func (c *LLMClient) doRequest(ctx context.Context, req ChatRequest) (Reply, error) {
 	reqBody, err := json.Marshal(req)
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal request: %w", err)
+		return Reply{}, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	// Create HTTP request
 	url := c.BaseURL + "/chat/completions"
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(reqBody))
 	if err != nil {
-		return "", fmt.Errorf("failed to create request: %w", redactErr(err))
+		return Reply{}, fmt.Errorf("failed to create request: %w", redactErr(err))
 	}
 
 	httpReq.Header.Set("Content-Type", "application/json")
@@ -322,33 +342,33 @@ func (c *LLMClient) doRequest(ctx context.Context, req ChatRequest) (string, err
 	// Send request
 	resp, err := c.HTTPClient.Do(httpReq)
 	if err != nil {
-		return "", fmt.Errorf("request failed: %w", redactErr(err))
+		return Reply{}, fmt.Errorf("request failed: %w", redactErr(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	// Read response body
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", fmt.Errorf("failed to read response: %w", err)
+		return Reply{}, fmt.Errorf("failed to read response: %w", err)
 	}
 
 	// Check for HTTP errors
 	if resp.StatusCode != http.StatusOK {
-		return "", newAPIError(resp.StatusCode, body, resp.Header.Get("Retry-After"))
+		return Reply{}, newAPIError(resp.StatusCode, body, resp.Header.Get("Retry-After"))
 	}
 
 	// Parse response
 	var chatResp ChatResponse
 	if err := json.Unmarshal(body, &chatResp); err != nil {
-		return "", &badReplyError{fmt.Errorf("failed to parse response: %w", err)}
+		return Reply{}, &badReplyError{fmt.Errorf("failed to parse response: %w", err)}
 	}
 
 	// Extract content
 	if len(chatResp.Choices) == 0 {
-		return "", &badReplyError{errors.New("no choices in response")}
+		return Reply{}, &badReplyError{errors.New("no choices in response")}
 	}
 
-	return chatResp.Choices[0].Message.Content, nil
+	return chatResp.Choices[0].reply(), nil
 }
 
 // badReplyError marks a 200 reply that cannot be parsed or has no choices, so

@@ -758,3 +758,72 @@ func TestLLMClient_BadReplyKeepsCause(t *testing.T) {
 		t.Errorf("errors.As did not find the *json.SyntaxError: %v", err)
 	}
 }
+
+// finishReasonCases are the finish_reason shapes an endpoint can send: the two
+// that matter downstream, and the absent, empty and null forms that must all
+// read as no reason rather than as a made-up one.
+var finishReasonCases = []struct {
+	name  string
+	field string // the raw `"finish_reason":...` member, or "" for none
+	want  string
+}{
+	{"length", `,"finish_reason":"length"`, "length"},
+	{"stop", `,"finish_reason":"stop"`, "stop"},
+	{"absent", ``, ""},
+	{"empty", `,"finish_reason":""`, ""},
+	{"null", `,"finish_reason":null`, ""},
+}
+
+// plainReplyBody is a raw chat completion body whose one choice carries field.
+func plainReplyBody(content, field string) string {
+	return `{"choices":[{"index":0,"message":{"role":"assistant","content":"` + content + `"}` + field + `}]}`
+}
+
+func TestCompleteMessagesReplyReturnsFinishReason(t *testing.T) {
+	// Defends the plain path handing back the reply's finish_reason. Before it
+	// did, a reply the model cut at its output limit ("length") came back as
+	// bare content, indistinguishable from a finished ("stop") answer.
+	for _, tc := range finishReasonCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, plainReplyBody("the answer", tc.field))
+			}))
+			defer server.Close()
+
+			client := NewLLMClient("test-key", server.URL, "test-model")
+			reply, err := client.CompleteMessagesReply(t.Context(), []Message{{Role: "user", Content: "hi"}}, nil)
+			if err != nil {
+				t.Fatalf("CompleteMessagesReply failed: %v", err)
+			}
+			if reply.Content != "the answer" {
+				t.Errorf("Content = %q, want %q", reply.Content, "the answer")
+			}
+			if reply.FinishReason != tc.want {
+				t.Errorf("FinishReason = %q, want %q", reply.FinishReason, tc.want)
+			}
+		})
+	}
+}
+
+func TestCompleteMessagesReplySendsResponseFormat(t *testing.T) {
+	// Defends the reply method sending the same request as
+	// CompleteMessagesWithFormat: a format dropped on the new path would let a
+	// --schema run silently ask for free text.
+	var got ChatRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &got)
+		_, _ = io.WriteString(w, plainReplyBody("{}", `,"finish_reason":"stop"`))
+	}))
+	defer server.Close()
+
+	client := NewLLMClient("test-key", server.URL, "test-model")
+	format := JSONSchemaFormat("answer", json.RawMessage(`{"type":"object"}`))
+	if _, err := client.CompleteMessagesReply(t.Context(), []Message{{Role: "user", Content: "hi"}}, format); err != nil {
+		t.Fatalf("CompleteMessagesReply failed: %v", err)
+	}
+	if got.ResponseFormat == nil || got.ResponseFormat.Type != "json_schema" || got.Stream {
+		t.Errorf("request = %+v, want a non-streaming json_schema request", got)
+	}
+}
