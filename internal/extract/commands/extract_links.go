@@ -755,14 +755,14 @@ Do not include any explanation or text outside the JSON.`
 		{Role: "system", Content: systemPrompt},
 		{Role: "user", Content: userPrompt},
 	}
-	response, _, err := sendRelevantRequest(ctx, client, messages, nil, timeout)
+	reply, _, err := sendRelevantRequest(ctx, client, messages, nil, timeout)
 	if err != nil {
 		return links, fmt.Errorf("LLM request failed: %w", err)
 	}
 	llmBytesSent.Add(int64(len(systemPrompt) + len(userPrompt)))
 
 	// Parse the response
-	rankings, err := parseLLMRankings(response, len(links))
+	rankings, err := parseLLMRankings(reply.Content, len(links))
 	if err != nil {
 		return links, fmt.Errorf("failed to parse LLM response: %w", err)
 	}

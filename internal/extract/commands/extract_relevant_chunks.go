@@ -110,6 +110,10 @@ type chunkedRead struct {
 	// err names every failed chunk, or the failed reduce call; the parts of
 	// the chunks that answered are kept beside it.
 	err error
+	// cutChunks numbers map replies that ended at the model's output limit;
+	// mergeCut records the same for the reduce reply.
+	cutChunks []int
+	mergeCut  bool
 	// reduceNote says the parts were left unreduced, and why, or that a
 	// --schema merge found conflicts; "" otherwise.
 	reduceNote string
@@ -128,6 +132,38 @@ func (r chunkedRead) truncation() string {
 		of = "at least "
 	}
 	return fmt.Sprintf("read %d of %s%d chunks", r.read, of, r.total)
+}
+
+const modelOutputLimitExplanation = "the model's reply ended at the model's output limit; the answer may be incomplete"
+
+// replyTruncations names each map or reduce reply cut at the output limit.
+// These notes stay apart from truncation: the model read the whole chunk, but
+// its own answer may be incomplete.
+func (r chunkedRead) replyTruncations() []string {
+	var notes []string
+	if len(r.cutChunks) > 0 {
+		if r.total == 1 {
+			notes = append(notes, modelOutputLimitExplanation)
+		} else {
+			numbers := make([]string, len(r.cutChunks))
+			for i, chunk := range r.cutChunks {
+				numbers[i] = strconv.Itoa(chunk)
+			}
+			label := "chunk " + numbers[0]
+			if len(numbers) > 1 {
+				label = "chunks " + strings.Join(numbers, ", ")
+			}
+			total := strconv.Itoa(r.total)
+			if r.atLeast {
+				total = "at least " + total
+			}
+			notes = append(notes, fmt.Sprintf("%s of %s: %s", label, total, modelOutputLimitExplanation))
+		}
+	}
+	if r.mergeCut {
+		notes = append(notes, "the merge: "+modelOutputLimitExplanation)
+	}
+	return notes
 }
 
 // mapChunks is the map pass over one input: content is cut into chunks under
@@ -155,7 +191,7 @@ func mapChunks(ctx context.Context, client *llmapi.LLMClient, content, contextTe
 			return r
 		}
 	}
-	answers := make([]string, r.read)
+	answers := make([]llmapi.Reply, r.read)
 	errs := make([]error, r.read)
 	var wg sync.WaitGroup
 	for i := range r.read {
@@ -176,7 +212,7 @@ func mapChunks(ctx context.Context, client *llmapi.LLMClient, content, contextTe
 
 	var failed []string
 	var first error
-	for i, answer := range answers {
+	for i, reply := range answers {
 		if errs[i] != nil {
 			failed = append(failed, strconv.Itoa(i+1))
 			if first == nil {
@@ -184,8 +220,11 @@ func mapChunks(ctx context.Context, client *llmapi.LLMClient, content, contextTe
 			}
 			continue
 		}
-		if !isNone(answer) {
-			r.parts = append(r.parts, answer)
+		if reply.FinishReason == "length" {
+			r.cutChunks = append(r.cutChunks, i+1)
+		}
+		if !isNone(reply.Content) {
+			r.parts = append(r.parts, reply.Content)
 		}
 	}
 	switch {
@@ -247,16 +286,21 @@ func reduceParts(ctx context.Context, client *llmapi.LLMClient, r *chunkedRead, 
 		return
 	}
 	defer func() { <-relevantCallSlots }()
-	answer, err := sendRelevantPrompt(ctx, client, relevantReduceSystemPrompt, prompt, extractRelevantTimeout, nil)
+	reply, err := sendRelevantPrompt(ctx, client, relevantReduceSystemPrompt, prompt, extractRelevantTimeout, nil)
 	switch {
 	case err != nil:
 		r.err = fmt.Errorf("reduce call merging %d parts failed: %w", len(r.parts), err)
-	case isNone(answer):
-		// The map pass found these parts; a merge that drops them all is
-		// not taken as "nothing relevant".
-		r.reduceNote = fmt.Sprintf("reduce answered NONE for %d parts; they are returned unreduced in document order", len(r.parts))
 	default:
-		r.parts = []string{answer}
+		if reply.FinishReason == "length" {
+			r.mergeCut = true
+		}
+		if isNone(reply.Content) {
+			// The map pass found these parts; a merge that drops them all is
+			// not taken as "nothing relevant".
+			r.reduceNote = fmt.Sprintf("reduce answered NONE for %d parts; they are returned unreduced in document order", len(r.parts))
+		} else {
+			r.parts = []string{reply.Content}
+		}
 	}
 }
 
