@@ -30,6 +30,7 @@ type streamChunk struct {
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
+	Usage json.RawMessage `json:"usage"`
 }
 
 // watchdogReader re-arms the idle watchdog on every successful read so
@@ -215,7 +216,7 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 		if len(chatResp.Choices) == 0 {
 			return Reply{}, true, errors.New("no choices in response")
 		}
-		return chatResp.Choices[0].reply(), true, nil
+		return chatResp.reply(), true, nil
 	}
 
 	var sb strings.Builder
@@ -223,6 +224,9 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 	// on the final content chunk or one of its own, and may follow it with a
 	// trailer whose reason is null.
 	var finishReason string
+	// usage is the last usage sent: providers put it on a trailing chunk with
+	// no choices, and may send null or nothing on the chunks around it.
+	var usage json.RawMessage
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxStreamLineSize)
 
@@ -253,6 +257,9 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 				finishReason = reason
 			}
 		}
+		if len(chunk.Usage) > 0 && string(chunk.Usage) != "null" {
+			usage = chunk.Usage
+		}
 		return false, nil
 	}
 
@@ -262,7 +269,7 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 		if sb.Len() == 0 {
 			return Reply{}, true, errors.New("no content in stream")
 		}
-		return Reply{Content: sb.String(), FinishReason: finishReason}, true, nil
+		return Reply{Content: sb.String(), FinishReason: finishReason, Usage: parseUsage(usage)}, true, nil
 	}
 
 	for scanner.Scan() {
@@ -307,5 +314,5 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 	if sb.Len() == 0 {
 		return Reply{}, receivedAny, errors.New("no content in stream")
 	}
-	return Reply{Content: sb.String(), FinishReason: finishReason}, true, nil
+	return Reply{Content: sb.String(), FinishReason: finishReason, Usage: parseUsage(usage)}, true, nil
 }

@@ -110,6 +110,53 @@ type ChatResponse struct {
 	Created int64    `json:"created"`
 	Model   string   `json:"model"`
 	Choices []Choice `json:"choices"`
+	// Usage is the usage member as the endpoint sent it, read by parseUsage.
+	// It stays raw so a shape the client does not expect cannot fail a reply
+	// the run was already billed for.
+	Usage json.RawMessage `json:"usage"`
+}
+
+// parseUsage is the usage in raw, or nil when it does not hold both counts:
+// a count missing, null or unreadable decoded as zero would understate the
+// cost.
+func parseUsage(raw json.RawMessage) *Usage {
+	var counts struct {
+		PromptTokens     json.RawMessage `json:"prompt_tokens"`
+		CompletionTokens json.RawMessage `json:"completion_tokens"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &counts) != nil {
+		return nil
+	}
+	prompt, ok := parseCount(counts.PromptTokens)
+	if !ok {
+		return nil
+	}
+	completion, ok := parseCount(counts.CompletionTokens)
+	if !ok {
+		return nil
+	}
+	return &Usage{PromptTokens: prompt, CompletionTokens: completion}
+}
+
+// parseCount reads a token count sent as a whole non-negative number, or as a
+// string holding one. ok is false for anything else, null and absent included.
+func parseCount(raw json.RawMessage) (count int, ok bool) {
+	var n json.Number
+	if len(raw) == 0 || string(raw) == "null" || json.Unmarshal(raw, &n) != nil {
+		return 0, false
+	}
+	f, err := n.Float64()
+	if err != nil || f < 0 || f != math.Trunc(f) || f > math.MaxInt32 {
+		return 0, false
+	}
+	return int(f), true
+}
+
+// reply is the first choice's content and finish reason, with the usage.
+func (r ChatResponse) reply() Reply {
+	reply := r.Choices[0].reply()
+	reply.Usage = parseUsage(r.Usage)
+	return reply
 }
 
 // APIError represents an API error response.
@@ -162,10 +209,19 @@ func (c *LLMClient) CompleteMessagesWithFormat(ctx context.Context, messages []M
 
 // Reply is a model's answer and the finish_reason the endpoint gave for it.
 // FinishReason "length" means the model stopped at its output limit, so
-// Content is cut off; an endpoint that sends no reason leaves it empty.
+// Content is cut off; an endpoint that sends no reason leaves it empty. Usage
+// is the reply's token counts, nil when the endpoint did not report both.
 type Reply struct {
 	Content      string
 	FinishReason string
+	Usage        *Usage
+}
+
+// Usage is the token counts an endpoint reported for one reply. An explicit
+// zero is a measured zero.
+type Usage struct {
+	PromptTokens     int
+	CompletionTokens int
 }
 
 // CompleteMessagesReply is CompleteMessagesWithFormat returning the reply's
@@ -368,7 +424,7 @@ func (c *LLMClient) doRequest(ctx context.Context, req ChatRequest) (Reply, erro
 		return Reply{}, &badReplyError{errors.New("no choices in response")}
 	}
 
-	return chatResp.Choices[0].reply(), nil
+	return chatResp.reply(), nil
 }
 
 // badReplyError marks a 200 reply that cannot be parsed or has no choices, so
