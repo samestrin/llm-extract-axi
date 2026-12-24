@@ -190,6 +190,37 @@ func TestRetriedRequestWithoutReplyDoesNotSuppressUsage(t *testing.T) {
 	}
 }
 
+// Defends the error guard at the shared request boundary: a call that exhausts
+// its retries returns an error and no reply, so it must not mark another file's
+// complete usage as incomplete. Inverting the guard turns this test red.
+func TestExhaustedCallWithoutReplyDoesNotSuppressUsage(t *testing.T) {
+	rec := newMapRecorder(t, func(user string) (string, int) {
+		if strings.Contains(user, "File: bad.txt") {
+			return "", http.StatusInternalServerError
+		}
+		return "good part", http.StatusOK
+	})
+	rec.usage = func(string) any { return reportedUsage(29, 31) }
+	dir := t.TempDir()
+	for _, name := range []string{"bad.txt", "good.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, out, _ := runCLI(t, "extract-relevant", "--path", dir, "--context", "c", "--json")
+	if code != 1 {
+		t.Fatalf("partial directory run exited %d, want 1:\n%s", code, out)
+	}
+	if rec.calls.Load() != 5 {
+		t.Fatalf("requests = %d, want four failed attempts and one success", rec.calls.Load())
+	}
+	doc := schemaDoc(t, out, true)
+	if got := docNumber(doc, "model_calls"); got != "5" {
+		t.Errorf("model_calls = %s, want every request counted", got)
+	}
+	checkStructuredUsage(t, out, jsShellForm{asJSON: true}, "29", "31")
+}
+
 // Defends the zero-reporting cases: an unreported ranking reply suppresses both
 // fields, and commands that never call a model print no invented zero totals.
 func TestUsageAbsentForUnreportedReplyAndNoModelRun(t *testing.T) {
