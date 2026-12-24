@@ -131,6 +131,12 @@ type ExtractLinksResult struct {
 	M         string `json:"m,omitempty"`
 	BytesSent *int64 `json:"bytes_sent,omitempty"`
 	BS        *int64 `json:"bs,omitempty"`
+	// PromptTokens and CompletionTokens are the ranking reply's counts, set
+	// only when it reported both.
+	PromptTokens     *int64 `json:"prompt_tokens,omitempty"`
+	PT               *int64 `json:"pt,omitempty"`
+	CompletionTokens *int64 `json:"completion_tokens,omitempty"`
+	CT               *int64 `json:"ct,omitempty"`
 	// Retries counts the ranking requests sent beyond the first: the
 	// client's retries of a 429 or 5xx. A failed ranking call counts its
 	// retries too, since they reached the model. Absent when none.
@@ -310,6 +316,7 @@ func runExtractLinks(cmd *cobra.Command, args []string) error {
 		}
 	}
 	result.Model, result.BytesSent = modelUse(llmapi.GetAPIConfig().Model)
+	result.PromptTokens, result.CompletionTokens = modelTokenUse()
 	if retries := llmRetries.Load(); retries > 0 {
 		result.Retries = &retries
 	}
@@ -839,6 +846,8 @@ func outputExtractLinksResult(cmd *cobra.Command, result ExtractLinksResult) err
 			Msg:  result.Message,
 			M:    result.Model,
 			BS:   result.BytesSent,
+			PT:   result.PromptTokens,
+			CT:   result.CompletionTokens,
 			RT:   result.Retries,
 			E:    result.Error,
 			Tr:   result.Truncated,
@@ -872,12 +881,16 @@ func outputExtractLinksResult(cmd *cobra.Command, result ExtractLinksResult) err
 		if result.Truncated != "" {
 			_, _ = fmt.Fprintf(w, "Truncated: %s\n", result.Truncated)
 		}
-		switch {
-		case result.Model != "" && result.Retries != nil:
-			_, _ = fmt.Fprintf(w, "Model: %s | Bytes sent: %d | Retries: %d\n", result.Model, *result.BytesSent, *result.Retries)
-		case result.Model != "":
-			_, _ = fmt.Fprintf(w, "Model: %s | Bytes sent: %d\n", result.Model, *result.BytesSent)
-		case result.Retries != nil:
+		if result.Model != "" {
+			line := fmt.Sprintf("Model: %s | Bytes sent: %d", result.Model, *result.BytesSent)
+			if result.PromptTokens != nil && result.CompletionTokens != nil {
+				line += fmt.Sprintf(" | Prompt tokens: %d | Completion tokens: %d", *result.PromptTokens, *result.CompletionTokens)
+			}
+			if result.Retries != nil {
+				line += fmt.Sprintf(" | Retries: %d", *result.Retries)
+			}
+			_, _ = fmt.Fprintln(w, line)
+		} else if result.Retries != nil {
 			// A failed ranking call has no model line, but its retries cost.
 			_, _ = fmt.Fprintf(w, "Retries: %d\n", *result.Retries)
 		}
