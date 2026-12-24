@@ -110,30 +110,52 @@ type ChatResponse struct {
 	Created int64    `json:"created"`
 	Model   string   `json:"model"`
 	Choices []Choice `json:"choices"`
-	// Usage is the token counts the endpoint reported, if any.
-	Usage *UsageField `json:"usage"`
+	// Usage is the usage member as the endpoint sent it, read by parseUsage.
+	// It stays raw so a shape the client does not expect cannot fail a reply
+	// the run was already billed for.
+	Usage json.RawMessage `json:"usage"`
 }
 
-// UsageField is the usage member as the endpoint sent it. A count it left out
-// or sent as null stays nil, so it is never read as a measured zero.
-type UsageField struct {
-	PromptTokens     *int `json:"prompt_tokens"`
-	CompletionTokens *int `json:"completion_tokens"`
-}
-
-// usage is the reported usage, or nil when the endpoint did not report both
-// counts: a missing count decoded as zero would understate the cost.
-func (u *UsageField) usage() *Usage {
-	if u == nil || u.PromptTokens == nil || u.CompletionTokens == nil {
+// parseUsage is the usage in raw, or nil when it does not hold both counts:
+// a count missing, null or unreadable decoded as zero would understate the
+// cost.
+func parseUsage(raw json.RawMessage) *Usage {
+	var counts struct {
+		PromptTokens     json.RawMessage `json:"prompt_tokens"`
+		CompletionTokens json.RawMessage `json:"completion_tokens"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &counts) != nil {
 		return nil
 	}
-	return &Usage{PromptTokens: *u.PromptTokens, CompletionTokens: *u.CompletionTokens}
+	prompt, ok := parseCount(counts.PromptTokens)
+	if !ok {
+		return nil
+	}
+	completion, ok := parseCount(counts.CompletionTokens)
+	if !ok {
+		return nil
+	}
+	return &Usage{PromptTokens: prompt, CompletionTokens: completion}
+}
+
+// parseCount reads a token count sent as a whole non-negative number, or as a
+// string holding one. ok is false for anything else, null and absent included.
+func parseCount(raw json.RawMessage) (count int, ok bool) {
+	var n json.Number
+	if len(raw) == 0 || string(raw) == "null" || json.Unmarshal(raw, &n) != nil {
+		return 0, false
+	}
+	f, err := n.Float64()
+	if err != nil || f < 0 || f != math.Trunc(f) || f > math.MaxInt32 {
+		return 0, false
+	}
+	return int(f), true
 }
 
 // reply is the first choice's content and finish reason, with the usage.
 func (r ChatResponse) reply() Reply {
 	reply := r.Choices[0].reply()
-	reply.Usage = r.Usage.usage()
+	reply.Usage = parseUsage(r.Usage)
 	return reply
 }
 
