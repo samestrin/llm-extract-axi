@@ -121,6 +121,9 @@ type ExtractRelevantResult struct {
 	// chunkCuts holds a note per input whose chunks past --max-chunks were
 	// not read; it becomes part of Truncated.
 	chunkCuts []string
+	// replyCuts holds a note per model reply that ended at its output limit;
+	// it becomes part of Truncated without adding the --max-chunks explanation.
+	replyCuts []string
 	// reduceNotes holds a note per input whose parts were left unreduced; it
 	// becomes Message.
 	reduceNotes []string
@@ -383,6 +386,10 @@ func runExtractRelevant(cmd *cobra.Command, args []string) error {
 		sort.Strings(result.chunkCuts)
 		cuts = append(cuts, fmt.Sprintf("%s; the content past --max-chunks %d was not read (raise --max-chunks to read more)", strings.Join(result.chunkCuts, "; "), extractRelevantMaxChunks))
 	}
+	if len(result.replyCuts) > 0 {
+		sort.Strings(result.replyCuts)
+		cuts = append(cuts, result.replyCuts...)
+	}
 	result.Truncated = strings.Join(cuts, "; ")
 	if result.Error == "" {
 		total := len(result.ExtractedParts)
@@ -484,6 +491,7 @@ func keepChunkedRead(read chunkedRead, result *ExtractRelevantResult) error {
 	if note := read.truncation(); note != "" {
 		result.chunkCuts = append(result.chunkCuts, note)
 	}
+	result.replyCuts = append(result.replyCuts, read.replyTruncations()...)
 	if read.reduceNote != "" {
 		result.reduceNotes = append(result.reduceNotes, read.reduceNote)
 	}
@@ -882,7 +890,7 @@ func processDirectory(cmd *cobra.Command, client *llmapi.LLMClient, dirPath stri
 		}
 		// The parts of the chunks that answered are kept even when another
 		// chunk of the file failed.
-		out := dirFileRead{note: read.truncation(), reduceNote: read.reduceNote}
+		out := dirFileRead{note: read.truncation(), replyCuts: read.replyTruncations(), reduceNote: read.reduceNote}
 		if len(read.parts) > 0 {
 			out.text = fmt.Sprintf("## %s\n\n%s", relPath, strings.Join(read.parts, "\n\n"))
 		}
@@ -902,6 +910,9 @@ func processDirectory(cmd *cobra.Command, client *llmapi.LLMClient, dirPath stri
 			}
 			if out.note != "" {
 				result.chunkCuts = append(result.chunkCuts, relPath+": "+out.note)
+			}
+			for _, note := range out.replyCuts {
+				result.replyCuts = append(result.replyCuts, relPath+": "+note)
 			}
 			if out.reduceNote != "" {
 				result.reduceNotes = append(result.reduceNotes, relPath+": "+out.reduceNote)
@@ -939,9 +950,10 @@ func dirFailureList(failed int, failures []string) string {
 }
 
 // dirFileRead is what a directory run kept of one file: its parts under a
-// heading naming it, its truncation note and its reduce note.
+// heading naming it, its truncation notes and its reduce note.
 type dirFileRead struct {
 	text, note, reduceNote string
+	replyCuts              []string
 }
 
 // runDeadline allows timeout seconds for each of up to files x (maxChunks+1)
@@ -970,13 +982,13 @@ func runDeadline(timeout, files, maxChunks int) time.Duration {
 // top with WithTimeout, so the effective bound is whichever fires first. Every
 // caller passes a non-nil context: cobra defaults cmd.Context() to
 // context.Background() on Execute, and processDirectory derives a child.
-func extractRelevantContent(ctx context.Context, client *llmapi.LLMClient, content, contextText string, timeout int) (string, error) {
+func extractRelevantContent(ctx context.Context, client *llmapi.LLMClient, content, contextText string, timeout int) (llmapi.Reply, error) {
 	return extractRelevantContentAgainst(ctx, client, content, contextText, timeout, relevantResolved)
 }
 
 // extractRelevantContentAgainst uses resolved for schema validation while the
 // prompt and response_format keep the run's real schema.
-func extractRelevantContentAgainst(ctx context.Context, client *llmapi.LLMClient, content, contextText string, timeout int, resolved *jsonschema.Resolved) (string, error) {
+func extractRelevantContentAgainst(ctx context.Context, client *llmapi.LLMClient, content, contextText string, timeout int, resolved *jsonschema.Resolved) (llmapi.Reply, error) {
 	systemPrompt := `You are a content extraction assistant. Your task is to extract only the parts of the provided content that are relevant to the given context.
 
 Rules:
@@ -997,7 +1009,8 @@ Rules:
 	llmPrompts.Add(1)
 
 	if relevantSchema != nil {
-		return sendSchemaPrompt(ctx, client, systemPrompt, userPrompt, timeout, resolved)
+		answer, err := sendSchemaPrompt(ctx, client, systemPrompt, userPrompt, timeout, resolved)
+		return llmapi.Reply{Content: answer}, err
 	}
 	return sendRelevantPrompt(ctx, client, systemPrompt, userPrompt, timeout, nil)
 }
@@ -1009,24 +1022,24 @@ Rules:
 // prompt once more without it, and the refusal is remembered so later schema
 // calls omit it. The refused request is not counted: it was turned away before
 // any model read it.
-func sendRelevantPrompt(ctx context.Context, client *llmapi.LLMClient, systemPrompt, userPrompt string, timeout int, format *llmapi.ResponseFormat) (string, error) {
+func sendRelevantPrompt(ctx context.Context, client *llmapi.LLMClient, systemPrompt, userPrompt string, timeout int, format *llmapi.ResponseFormat) (llmapi.Reply, error) {
 	messages := []llmapi.Message{{Role: "system", Content: systemPrompt}, {Role: "user", Content: userPrompt}}
 	promptBytes := int64(len(systemPrompt) + len(userPrompt))
 	if format != nil {
-		answer, sent, err := sendRelevantRequest(ctx, client, messages, format, timeout)
+		reply, sent, err := sendRelevantRequest(ctx, client, messages, format, timeout)
 		var apiErr *llmapi.APIError
 		if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusBadRequest {
 			countRelevantCalls(sent, promptBytes)
-			return answer, err
+			return reply, err
 		}
 		relevantFormatRefused.Store(true)
 		// The 400 answered the last request sent; any before it (a retried
 		// 429 or 5xx) reached the endpoint and count.
 		countRelevantCalls(sent-1, promptBytes)
 	}
-	answer, sent, err := sendRelevantRequest(ctx, client, messages, nil, timeout)
+	reply, sent, err := sendRelevantRequest(ctx, client, messages, nil, timeout)
 	countRelevantCalls(sent, promptBytes)
-	return answer, err
+	return reply, err
 }
 
 // sendRelevantRequest sends one request, with its retries, under the
@@ -1035,7 +1048,7 @@ func sendRelevantPrompt(ctx context.Context, client *llmapi.LLMClient, systemPro
 // status or times out, and a retry sends the prompt again; one that never
 // connected did not, so a model that was never reached is not reported as
 // used. Every request written after the first is added to retries.
-func sendRelevantRequest(ctx context.Context, client *llmapi.LLMClient, messages []llmapi.Message, format *llmapi.ResponseFormat, timeout int) (string, int64, error) {
+func sendRelevantRequest(ctx context.Context, client *llmapi.LLMClient, messages []llmapi.Message, format *llmapi.ResponseFormat, timeout int) (llmapi.Reply, int64, error) {
 	callCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
 	var sent atomic.Int64
@@ -1046,12 +1059,12 @@ func sendRelevantRequest(ctx context.Context, client *llmapi.LLMClient, messages
 			}
 		},
 	})
-	answer, err := client.CompleteMessagesWithFormat(callCtx, messages, format)
+	reply, err := client.CompleteMessagesReply(callCtx, messages, format)
 	n := sent.Load()
 	if n > 1 {
 		llmRetries.Add(n - 1)
 	}
-	return answer, n, err
+	return reply, n, err
 }
 
 // countRelevantCalls adds n requests of promptBytes each to model_calls and
@@ -1229,6 +1242,9 @@ func extractRelevantHelp(result ExtractRelevantResult) []string {
 	// Chunks past --max-chunks were not read: say how to read them.
 	if len(result.chunkCuts) > 0 {
 		help = append(help, fmt.Sprintf("Read more of the input: llm-extract extract-relevant --path %s --context '<topic>' --max-chunks %d", pathArg(field), 2*extractRelevantMaxChunks))
+	}
+	if len(result.replyCuts) > 0 {
+		help = append(help, "Narrow --context and run again: llm-extract extract-relevant --path "+pathArg(field)+" --context '<narrower topic>'")
 	}
 	return help
 }

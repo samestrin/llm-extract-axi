@@ -200,20 +200,20 @@ func schemaFeedback(problem string) string {
 // the prompt; an answer invalid again is an invalidOutputError, never
 // returned as data. Each call is counted in model_calls.
 func sendSchemaPrompt(ctx context.Context, client *llmapi.LLMClient, systemPrompt, userPrompt string, timeout int, resolved *jsonschema.Resolved) (string, error) {
-	answer, err := sendRelevantPrompt(ctx, client, systemPrompt, userPrompt, timeout, relevantFormat())
+	reply, err := sendRelevantPrompt(ctx, client, systemPrompt, userPrompt, timeout, relevantFormat())
 	if err != nil {
 		return "", err
 	}
-	answer = stripAnswerFence(answer)
+	answer := stripAnswerFence(reply.Content)
 	problem := answerProblemAgainst(answer, resolved)
 	if problem == "" {
 		return answer, nil
 	}
-	answer, err = sendRelevantPrompt(ctx, client, systemPrompt, userPrompt+schemaFeedback(problem), timeout, relevantFormat())
+	reply, err = sendRelevantPrompt(ctx, client, systemPrompt, userPrompt+schemaFeedback(problem), timeout, relevantFormat())
 	if err != nil {
 		return "", fmt.Errorf("the retry after an answer that did not validate against --schema failed: %w", err)
 	}
-	answer = stripAnswerFence(answer)
+	answer = stripAnswerFence(reply.Content)
 	if problem := answerProblemAgainst(answer, resolved); problem != "" {
 		return "", &invalidOutputError{output: answer, problem: problem}
 	}

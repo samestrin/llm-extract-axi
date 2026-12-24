@@ -24,14 +24,15 @@ import (
 // bytes_sent counts them: system prompt plus user prompt. sent sums the same
 // bytes over every call, failed ones included.
 type mapRecorder struct {
-	calls    atomic.Int64
-	answered atomic.Int64
-	bytes    atomic.Int64
-	sent     atomic.Int64
-	inFlight atomic.Int64
-	peak     atomic.Int64
-	mu       sync.Mutex
-	prompts  []string
+	calls        atomic.Int64
+	answered     atomic.Int64
+	bytes        atomic.Int64
+	sent         atomic.Int64
+	inFlight     atomic.Int64
+	peak         atomic.Int64
+	finishReason func(user string) string
+	mu           sync.Mutex
+	prompts      []string
 }
 
 func newMapRecorder(t *testing.T, reply func(user string) (string, int)) *mapRecorder {
@@ -75,7 +76,11 @@ func newMapRecorder(t *testing.T, reply func(user string) (string, int)) *mapRec
 		rec.answered.Add(1)
 		rec.bytes.Add(int64(len(system) + len(user)))
 		w.Header().Set("Content-Type", "application/json")
-		body, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "content": answer}}}})
+		choice := map[string]any{"message": map[string]any{"role": "assistant", "content": answer}}
+		if rec.finishReason != nil {
+			choice["finish_reason"] = rec.finishReason(user)
+		}
+		body, _ := json.Marshal(map[string]any{"choices": []any{choice}})
 		_, _ = w.Write(body)
 	}))
 	t.Cleanup(srv.Close)
