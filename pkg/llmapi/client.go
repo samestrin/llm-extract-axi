@@ -110,6 +110,31 @@ type ChatResponse struct {
 	Created int64    `json:"created"`
 	Model   string   `json:"model"`
 	Choices []Choice `json:"choices"`
+	// Usage is the token counts the endpoint reported, if any.
+	Usage *UsageField `json:"usage"`
+}
+
+// UsageField is the usage member as the endpoint sent it. A count it left out
+// or sent as null stays nil, so it is never read as a measured zero.
+type UsageField struct {
+	PromptTokens     *int `json:"prompt_tokens"`
+	CompletionTokens *int `json:"completion_tokens"`
+}
+
+// usage is the reported usage, or nil when the endpoint did not report both
+// counts: a missing count decoded as zero would understate the cost.
+func (u *UsageField) usage() *Usage {
+	if u == nil || u.PromptTokens == nil || u.CompletionTokens == nil {
+		return nil
+	}
+	return &Usage{PromptTokens: *u.PromptTokens, CompletionTokens: *u.CompletionTokens}
+}
+
+// reply is the first choice's content and finish reason, with the usage.
+func (r ChatResponse) reply() Reply {
+	reply := r.Choices[0].reply()
+	reply.Usage = r.Usage.usage()
+	return reply
 }
 
 // APIError represents an API error response.
@@ -162,13 +187,16 @@ func (c *LLMClient) CompleteMessagesWithFormat(ctx context.Context, messages []M
 
 // Reply is a model's answer and the finish_reason the endpoint gave for it.
 // FinishReason "length" means the model stopped at its output limit, so
-// Content is cut off; an endpoint that sends no reason leaves it empty.
+// Content is cut off; an endpoint that sends no reason leaves it empty. Usage
+// is the reply's token counts, nil when the endpoint did not report both.
 type Reply struct {
 	Content      string
 	FinishReason string
 	Usage        *Usage
 }
 
+// Usage is the token counts an endpoint reported for one reply. An explicit
+// zero is a measured zero.
 type Usage struct {
 	PromptTokens     int
 	CompletionTokens int
@@ -374,7 +402,7 @@ func (c *LLMClient) doRequest(ctx context.Context, req ChatRequest) (Reply, erro
 		return Reply{}, &badReplyError{errors.New("no choices in response")}
 	}
 
-	return chatResp.Choices[0].reply(), nil
+	return chatResp.reply(), nil
 }
 
 // badReplyError marks a 200 reply that cannot be parsed or has no choices, so
