@@ -534,3 +534,25 @@ func TestCompleteMessagesStreamReplyPlainJSONFallbackReturnsUsage(t *testing.T) 
 		})
 	}
 }
+
+func TestCompleteMessagesStreamReplyKeepsUsageAfterLaterChunks(t *testing.T) {
+	// Defends a measured usage surviving the chunks after it: a provider that
+	// sends usage before a final chunk with usage null or absent must not
+	// have the counts it reported dropped to unreported.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := sseHandler(t, w)
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":9}}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{},"finish_reason":null}],"usage":null}`+"\n\n")
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{},"finish_reason":null}]}`+"\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer server.Close()
+
+	client := NewLLMClient("test-key", server.URL, "test-model")
+	reply, err := client.CompleteMessagesStreamReply(t.Context(), []Message{{Role: "user", Content: "hi"}}, 5*time.Second)
+	if err != nil {
+		t.Fatalf("CompleteMessagesStreamReply failed: %v", err)
+	}
+	checkUsage(t, reply.Usage, &Usage{PromptTokens: 7, CompletionTokens: 9})
+}

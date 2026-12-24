@@ -845,6 +845,16 @@ var usageCases = []struct {
 	{"only completion", `,"usage":{"completion_tokens":34}`, nil},
 	{"null prompt", `,"usage":{"prompt_tokens":null,"completion_tokens":34}`, nil},
 	{"null completion", `,"usage":{"prompt_tokens":12,"completion_tokens":null}`, nil},
+	// A count sent in a shape the client does not expect must not fail a
+	// reply the run was already billed for: a whole float or a numeric string
+	// still reads, and anything else is unreported.
+	{"whole float", `,"usage":{"prompt_tokens":12.0,"completion_tokens":34}`, &Usage{PromptTokens: 12, CompletionTokens: 34}},
+	{"numeric string", `,"usage":{"prompt_tokens":"12","completion_tokens":34}`, &Usage{PromptTokens: 12, CompletionTokens: 34}},
+	{"fractional", `,"usage":{"prompt_tokens":12.5,"completion_tokens":34}`, nil},
+	{"negative", `,"usage":{"prompt_tokens":-1,"completion_tokens":34}`, nil},
+	{"text count", `,"usage":{"prompt_tokens":"many","completion_tokens":34}`, nil},
+	{"bool count", `,"usage":{"prompt_tokens":true,"completion_tokens":34}`, nil},
+	{"not an object", `,"usage":"n/a"`, nil},
 }
 
 // plainUsageBody is a raw chat completion body with one choice and field.
