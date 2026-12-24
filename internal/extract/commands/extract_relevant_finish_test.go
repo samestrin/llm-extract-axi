@@ -262,3 +262,29 @@ func TestExtractRelevantReplyLengthPreservesMaxChunksReporting(t *testing.T) {
 		t.Errorf("help = %v, want the existing input step and one output-limit step", help)
 	}
 }
+
+// Defends the bounded local-file note: when the read cap proves more input
+// exists, both the input and output-limit notes say the chunk total is a floor.
+func TestExtractRelevantReplyLengthBoundedFileReportsAtLeastTotal(t *testing.T) {
+	rec := newMapRecorder(t, func(string) (string, int) { return "cut answer", http.StatusOK })
+	rec.finishReason = func(string) string { return "length" }
+	doc := strings.Repeat("x", maxRelevantPromptBytes+1)
+	total := len(chunksFor(t, doc, "c"))
+	target := filepath.Join(t.TempDir(), "doc.md")
+	writeFiles(t, filepath.Dir(target), map[string]string{"doc.md": doc})
+
+	code, out, _ := runCLI(t, "extract-relevant", "--path", target, "--context", "c", "--max-chunks", "1", "--json")
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	got := decodeExtractResult(t, out)
+	inputNote := "read 1 of at least " + fmt.Sprint(total) + " chunks; the content past --max-chunks 1 was not read (raise --max-chunks to read more)"
+	outputNote := "chunk 1 of at least " + fmt.Sprint(total) + ": " + replyCutExplanation
+	want := inputNote + "; " + outputNote
+	if got.Truncated != want {
+		t.Errorf("truncated = %q, want %q", got.Truncated, want)
+	}
+	if len(got.ExtractedParts) != 1 || got.ExtractedParts[0] != "cut answer" {
+		t.Errorf("the cut answer was not kept: %v", got.ExtractedParts)
+	}
+}
