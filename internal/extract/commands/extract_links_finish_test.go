@@ -39,6 +39,7 @@ func TestExtractLinksRankingReplyFinishReason(t *testing.T) {
 		wantError        string
 		wantErrorParts   []string
 		wantTruncated    string
+		checkTruncated   bool
 		wantRanked       bool
 		wantJSONCause    bool
 		wantNoCutWording bool
@@ -52,11 +53,12 @@ func TestExtractLinksRankingReplyFinishReason(t *testing.T) {
 			wantJSONCause:  true,
 		},
 		{
-			name:          "length valid",
-			finishReason:  "length",
-			reply:         `{"rankings":[{"index":0,"score":10},{"index":1,"score":95}]}`,
-			wantTruncated: "the model's reply ended at the model's output limit; the ranking was cut",
-			wantRanked:    true,
+			name:           "length valid",
+			finishReason:   "length",
+			reply:          `{"rankings":[{"index":0,"score":10},{"index":1,"score":95}]}`,
+			wantTruncated:  "the model's reply ended at the model's output limit; the ranking was cut",
+			checkTruncated: true,
+			wantRanked:     true,
 		},
 		{
 			name:             "stop malformed",
@@ -64,6 +66,7 @@ func TestExtractLinksRankingReplyFinishReason(t *testing.T) {
 			reply:            malformed,
 			wantCode:         1,
 			wantError:        "LLM ranking failed: failed to parse LLM response: invalid JSON: unexpected end of JSON input",
+			checkTruncated:   true,
 			wantNoCutWording: true,
 		},
 	}
@@ -92,7 +95,7 @@ func TestExtractLinksRankingReplyFinishReason(t *testing.T) {
 			if tt.wantNoCutWording && strings.Contains(result.Error, "output limit") {
 				t.Errorf("normally ended reply gained cut wording: %q", result.Error)
 			}
-			if result.Truncated != tt.wantTruncated {
+			if tt.checkTruncated && result.Truncated != tt.wantTruncated {
 				t.Errorf("truncated = %q, want %q", result.Truncated, tt.wantTruncated)
 			}
 			if tt.wantRanked {

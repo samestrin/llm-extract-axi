@@ -144,8 +144,9 @@ type ExtractLinksResult struct {
 	RT      *int64 `json:"rt,omitempty"`
 	Error   string `json:"error,omitempty"`
 	E       string `json:"e,omitempty"`
-	// Truncated says the model ranked a cut-down input: only the first
-	// --max-links links, or a prompt cut at maxLinksPromptBytes.
+	// Truncated says the model ranked a cut-down input (only the first
+	// --max-links links, or a prompt cut at maxLinksPromptBytes), or that the
+	// model's ranking reply was cut at its output limit.
 	Truncated string `json:"truncated,omitempty"`
 	Tr        string `json:"tr,omitempty"`
 	// Help is next steps, set only under --axi; --json never carries it.
@@ -292,14 +293,14 @@ func runExtractLinks(cmd *cobra.Command, args []string) error {
 			// All of them: rankLinksWithLLM may return only the first --max-links.
 			found := len(links)
 			result.countBoundCut = found > extractLinksMaxLinks
-			ranked, err := rankLinksWithLLM(cmd.Context(), links, extractLinksContext, extractLinksTimeout, extractLinksMaxLinks)
+			ranked, replyCut, err := rankLinksWithLLM(cmd.Context(), links, extractLinksContext, extractLinksTimeout, extractLinksMaxLinks)
 			if err != nil {
 				cause = fmt.Errorf("LLM ranking failed: %w", err)
 				result.Error = cause.Error()
 				result.Truncated = failedRankingTruncation(found, extractLinksMaxLinks)
 			} else {
 				links = ranked
-				result.Truncated = rankingTruncation(found, extractLinksMaxLinks)
+				result.Truncated = rankingTruncation(found, extractLinksMaxLinks, replyCut)
 			}
 		}
 		result.Links = links
@@ -388,15 +389,18 @@ func isKeyProblem(err error) bool {
 	return errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden)
 }
 
-// rankingTruncation says how the model's ranking input was cut down from the
-// found links, or returns "" when it saw them all.
-func rankingTruncation(found, maxLinks int) string {
+// rankingTruncation says how the model's ranking input or reply was cut, or
+// returns "" when neither was.
+func rankingTruncation(found, maxLinks int, replyCut bool) string {
 	var notes []string
 	if found > maxLinks {
 		notes = append(notes, fmt.Sprintf("the model ranked only the first %d of %d links; the other %d are not in the result", maxLinks, found, found-maxLinks))
 	}
 	if llmPromptsCut.Load() > 0 {
 		notes = append(notes, fmt.Sprintf("the ranking input was cut at %d bytes; links past the cut were not seen by the model and keep their page-position score", maxLinksPromptBytes))
+	}
+	if replyCut {
+		notes = append(notes, "the model's reply ended at the model's output limit; the ranking was cut")
 	}
 	return strings.Join(notes, "; ")
 }
@@ -695,16 +699,17 @@ type LLMRanking struct {
 
 // rankLinksWithLLM uses an LLM to rank links by relevance to the given context.
 // The model call runs under ctx with the per-call timeout as a child deadline,
-// so whichever fires first ends it.
-func rankLinksWithLLM(ctx context.Context, links []LinkInfo, contextText string, timeout, maxLinks int) ([]LinkInfo, error) {
+// so whichever fires first ends it. replyCut reports a reply that ended at the
+// model's output limit, including one whose content could not be parsed.
+func rankLinksWithLLM(ctx context.Context, links []LinkInfo, contextText string, timeout, maxLinks int) (ranked []LinkInfo, replyCut bool, err error) {
 	if len(links) == 0 {
-		return links, nil
+		return links, false, nil
 	}
 
 	// Load API configuration
 	config := llmapi.GetAPIConfig()
 	if err := config.Validate(); err != nil {
-		return links, fmt.Errorf("API configuration error: %w", err)
+		return links, false, fmt.Errorf("API configuration error: %w", err)
 	}
 
 	// Create LLM client
@@ -743,7 +748,7 @@ Do not include any explanation or text outside the JSON.`
 
 	linksJSON, err := json.Marshal(llmLinks)
 	if err != nil {
-		return links, fmt.Errorf("failed to marshal links: %w", err)
+		return links, false, fmt.Errorf("failed to marshal links: %w", err)
 	}
 
 	userPrompt := fmt.Sprintf("Context: %s\n\nLinks to rank:\n%s", contextText, string(linksJSON))
@@ -764,14 +769,18 @@ Do not include any explanation or text outside the JSON.`
 	}
 	reply, _, err := sendRelevantRequest(ctx, client, messages, nil, timeout)
 	if err != nil {
-		return links, fmt.Errorf("LLM request failed: %w", err)
+		return links, false, fmt.Errorf("LLM request failed: %w", err)
 	}
 	llmBytesSent.Add(int64(len(systemPrompt) + len(userPrompt)))
+	replyCut = reply.FinishReason == "length"
 
 	// Parse the response
 	rankings, err := parseLLMRankings(reply.Content, len(links))
 	if err != nil {
-		return links, fmt.Errorf("failed to parse LLM response: %w", err)
+		if replyCut {
+			return links, true, fmt.Errorf("failed to parse LLM response cut at the model's output limit: %w", err)
+		}
+		return links, false, fmt.Errorf("failed to parse LLM response: %w", err)
 	}
 
 	// Apply scores to links
@@ -784,7 +793,7 @@ Do not include any explanation or text outside the JSON.`
 	// Re-sort by new scores
 	sortLinksByScore(links)
 
-	return links, nil
+	return links, replyCut, nil
 }
 
 // parseLLMRankings parses the LLM response into rankings
