@@ -83,6 +83,13 @@ type ExtractRelevantResult struct {
 	// counted. BytesSent is the sum of the counted prompts.
 	ModelCalls *int64 `json:"model_calls,omitempty"`
 	MC         *int64 `json:"mc,omitempty"`
+	// PromptTokens and CompletionTokens total the replies received when every
+	// reply reported both counts. Requests that got no reply are ignored; one
+	// reply without usage suppresses both fields.
+	PromptTokens     *int64 `json:"prompt_tokens,omitempty"`
+	PT               *int64 `json:"pt,omitempty"`
+	CompletionTokens *int64 `json:"completion_tokens,omitempty"`
+	CT               *int64 `json:"ct,omitempty"`
 	// Retries counts the requests sent beyond the first of each model call:
 	// the client's retries of a 429 or 5xx. They are in model_calls too.
 	// Absent when no request was retried.
@@ -152,6 +159,12 @@ var llmCalls atomic.Int64
 // model call: retries. Reset with llmBytesSent.
 var llmRetries atomic.Int64
 
+// llmPromptTokens and llmCompletionTokens sum usage over replies received in
+// one run. llmUsageReplies distinguishes measured zero totals from no replies;
+// llmUsageIncomplete suppresses both totals when any reply omitted usage.
+var llmPromptTokens, llmCompletionTokens, llmUsageReplies atomic.Int64
+var llmUsageIncomplete atomic.Bool
+
 // relevantFormatRefused remembers an endpoint's 400 to response_format for the
 // rest of the run. Concurrent chunk calls may read and set it at the same time.
 var relevantFormatRefused atomic.Bool
@@ -168,6 +181,10 @@ func resetModelUse() {
 	llmPromptsCut.Store(0)
 	llmCalls.Store(0)
 	llmRetries.Store(0)
+	llmPromptTokens.Store(0)
+	llmCompletionTokens.Store(0)
+	llmUsageReplies.Store(0)
+	llmUsageIncomplete.Store(false)
 	relevantFormatRefused.Store(false)
 }
 
@@ -179,6 +196,30 @@ func modelUse(model string) (string, *int64) {
 		return "", nil
 	}
 	return model, &sent
+}
+
+// modelTokenUse returns complete reply totals, or nothing when no reply arrived
+// or any reply omitted either count. Failed requests are absent by design:
+// these are tokens of replies received, not a bill for every request sent.
+func modelTokenUse() (prompt, completion *int64) {
+	if llmUsageReplies.Load() == 0 || llmUsageIncomplete.Load() {
+		return nil, nil
+	}
+	promptTotal := llmPromptTokens.Load()
+	completionTotal := llmCompletionTokens.Load()
+	return &promptTotal, &completionTotal
+}
+
+// countReplyUsage adds one successful reply's usage. A reply without both
+// counts makes the run's usage incomplete without discarding the other totals.
+func countReplyUsage(reply llmapi.Reply) {
+	if reply.Usage == nil {
+		llmUsageIncomplete.Store(true)
+		return
+	}
+	llmUsageReplies.Add(1)
+	llmPromptTokens.Add(int64(reply.Usage.PromptTokens))
+	llmCompletionTokens.Add(int64(reply.Usage.CompletionTokens))
 }
 
 // isNone reports whether the model answered that nothing was relevant.
@@ -375,6 +416,7 @@ func runExtractRelevant(cmd *cobra.Command, args []string) error {
 
 	result.ProcessingTimeS = time.Since(startTime).Seconds()
 	result.Model, result.BytesSent = modelUse(config.Model)
+	result.PromptTokens, result.CompletionTokens = modelTokenUse()
 	if calls := llmCalls.Load(); calls > 0 {
 		result.ModelCalls = &calls
 	}
@@ -1059,6 +1101,11 @@ func sendRelevantRequest(ctx context.Context, client *llmapi.LLMClient, messages
 		},
 	})
 	reply, err := client.CompleteMessagesReply(callCtx, messages, format)
+	if err == nil {
+		countReplyUsage(reply)
+	} else if llmapi.IsBadReply(err) {
+		llmUsageIncomplete.Store(true)
+	}
 	n := sent.Load()
 	if n > 1 {
 		llmRetries.Add(n - 1)
@@ -1142,6 +1189,8 @@ func outputExtractResult(cmd *cobra.Command, result ExtractRelevantResult) error
 			M:    result.Model,
 			BS:   result.BytesSent,
 			MC:   result.ModelCalls,
+			PT:   result.PromptTokens,
+			CT:   result.CompletionTokens,
 			RT:   result.Retries,
 			Tr:   result.Truncated,
 			SK:   result.Skipped,
@@ -1256,6 +1305,9 @@ func costLine(result ExtractRelevantResult) string {
 		return ""
 	}
 	line := fmt.Sprintf("model_calls: %d, bytes_sent: %d", *result.ModelCalls, *result.BytesSent)
+	if result.PromptTokens != nil && result.CompletionTokens != nil {
+		line += fmt.Sprintf(", prompt_tokens: %d, completion_tokens: %d", *result.PromptTokens, *result.CompletionTokens)
+	}
 	if result.Retries != nil {
 		line += fmt.Sprintf(", retries: %d", *result.Retries)
 	}
