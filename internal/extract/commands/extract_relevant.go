@@ -1103,6 +1103,8 @@ func sendRelevantRequest(ctx context.Context, client *llmapi.LLMClient, messages
 	reply, err := client.CompleteMessagesReply(callCtx, messages, format)
 	if err == nil {
 		countReplyUsage(reply)
+	} else if llmapi.IsBadReply(err) {
+		llmUsageIncomplete.Store(true)
 	}
 	n := sent.Load()
 	if n > 1 {

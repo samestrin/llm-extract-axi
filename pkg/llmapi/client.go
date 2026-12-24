@@ -435,6 +435,13 @@ func (e *badReplyError) Error() string { return e.err.Error() }
 
 func (e *badReplyError) Unwrap() error { return e.err }
 
+// IsBadReply reports whether err came from a 200 response the endpoint answered
+// with but the client could not use. It is a reply, not a transport failure.
+func IsBadReply(err error) bool {
+	var badReply *badReplyError
+	return errors.As(err, &badReply)
+}
+
 // newAPIError builds the error for a non-200 response body. It returns the
 // populated *APIError itself, not a fmt.Errorf wrap around it: wrapping
 // doubled the text, because %w renders the APIError's own Error() (which
