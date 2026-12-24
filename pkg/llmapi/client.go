@@ -166,6 +166,12 @@ func (c *LLMClient) CompleteMessagesWithFormat(ctx context.Context, messages []M
 type Reply struct {
 	Content      string
 	FinishReason string
+	Usage        *Usage
+}
+
+type Usage struct {
+	PromptTokens     int
+	CompletionTokens int
 }
 
 // CompleteMessagesReply is CompleteMessagesWithFormat returning the reply's

@@ -463,3 +463,74 @@ func TestCompleteMessagesStreamReplyPlainJSONFallbackReturnsFinishReason(t *test
 		})
 	}
 }
+
+func TestCompleteMessagesStreamReplyReturnsUsage(t *testing.T) {
+	// Defends the SSE path handing back the usage of the stream's trailing
+	// usage chunk (sent with no choices, after the finish reason), and
+	// reporting a stream without a complete usage as unreported, not zero.
+	for _, tc := range usageCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				flusher := sseHandler(t, w)
+				_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"part one "},"finish_reason":null}],"usage":null}`+"\n\n")
+				_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"part two"},"finish_reason":"stop"}],"usage":null}`+"\n\n")
+				_, _ = fmt.Fprint(w, `data: {"choices":[]`+tc.field+`}`+"\n\n")
+				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+				flusher.Flush()
+			}))
+			defer server.Close()
+
+			client := NewLLMClient("test-key", server.URL, "test-model")
+			reply, err := client.CompleteMessagesStreamReply(t.Context(), []Message{{Role: "user", Content: "hi"}}, 5*time.Second)
+			if err != nil {
+				t.Fatalf("CompleteMessagesStreamReply failed: %v", err)
+			}
+			if reply.Content != "part one part two" || reply.FinishReason != "stop" {
+				t.Errorf("reply = %+v, want content %q and reason %q", reply, "part one part two", "stop")
+			}
+			checkUsage(t, reply.Usage, tc.want)
+		})
+	}
+}
+
+func TestCompleteMessagesStreamReplyUsageWithoutDone(t *testing.T) {
+	// Defends the usage surviving a stream that closes without [DONE]: that
+	// path assembles the reply separately and could drop it.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := sseHandler(t, w)
+		_, _ = fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"cut"},"finish_reason":"length"}],"usage":{"prompt_tokens":7,"completion_tokens":9}}`+"\n\n")
+		flusher.Flush()
+	}))
+	defer server.Close()
+
+	client := NewLLMClient("test-key", server.URL, "test-model")
+	reply, err := client.CompleteMessagesStreamReply(t.Context(), []Message{{Role: "user", Content: "hi"}}, 5*time.Second)
+	if err != nil {
+		t.Fatalf("CompleteMessagesStreamReply failed: %v", err)
+	}
+	checkUsage(t, reply.Usage, &Usage{PromptTokens: 7, CompletionTokens: 9})
+}
+
+func TestCompleteMessagesStreamReplyPlainJSONFallbackReturnsUsage(t *testing.T) {
+	// Defends a gateway that ignores stream:true and answers with a whole
+	// completion: its usage must come back the same as on the plain path.
+	for _, tc := range usageCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, plainUsageBody("non-streamed", tc.field))
+			}))
+			defer server.Close()
+
+			client := NewLLMClient("test-key", server.URL, "test-model")
+			reply, err := client.CompleteMessagesStreamReply(t.Context(), []Message{{Role: "user", Content: "hi"}}, 5*time.Second)
+			if err != nil {
+				t.Fatalf("CompleteMessagesStreamReply failed: %v", err)
+			}
+			if reply.Content != "non-streamed" {
+				t.Errorf("Content = %q, want %q", reply.Content, "non-streamed")
+			}
+			checkUsage(t, reply.Usage, tc.want)
+		})
+	}
+}

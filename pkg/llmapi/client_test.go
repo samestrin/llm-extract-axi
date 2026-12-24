@@ -827,3 +827,66 @@ func TestCompleteMessagesReplySendsResponseFormat(t *testing.T) {
 		t.Errorf("request = %+v, want a non-streaming json_schema request", got)
 	}
 }
+
+// usageCases are the usage shapes an endpoint can send. Only a usage carrying
+// both counts is measured: decoding a missing or null count as zero would
+// understate what a run cost.
+var usageCases = []struct {
+	name  string
+	field string // the raw `"usage":...` member, or "" for none
+	want  *Usage
+}{
+	{"both", `,"usage":{"prompt_tokens":12,"completion_tokens":34,"total_tokens":46}`, &Usage{PromptTokens: 12, CompletionTokens: 34}},
+	{"explicit zero", `,"usage":{"prompt_tokens":0,"completion_tokens":0}`, &Usage{}},
+	{"absent", ``, nil},
+	{"null", `,"usage":null`, nil},
+	{"empty object", `,"usage":{}`, nil},
+	{"only prompt", `,"usage":{"prompt_tokens":12}`, nil},
+	{"only completion", `,"usage":{"completion_tokens":34}`, nil},
+	{"null prompt", `,"usage":{"prompt_tokens":null,"completion_tokens":34}`, nil},
+	{"null completion", `,"usage":{"prompt_tokens":12,"completion_tokens":null}`, nil},
+}
+
+// plainUsageBody is a raw chat completion body with one choice and field.
+func plainUsageBody(content, field string) string {
+	return `{"choices":[{"index":0,"message":{"role":"assistant","content":"` + content + `"},"finish_reason":"stop"}]` + field + `}`
+}
+
+// checkUsage fails t unless got is the same report as want: both unreported,
+// or both measured with equal counts.
+func checkUsage(t *testing.T, got, want *Usage) {
+	t.Helper()
+	switch {
+	case want == nil && got != nil:
+		t.Errorf("Usage = %+v, want unreported (nil)", *got)
+	case want != nil && got == nil:
+		t.Errorf("Usage = nil, want %+v", *want)
+	case want != nil && *got != *want:
+		t.Errorf("Usage = %+v, want %+v", *got, *want)
+	}
+}
+
+func TestCompleteMessagesReplyReturnsUsage(t *testing.T) {
+	// Defends the plain path handing back the reply's token usage, and
+	// reporting it as unreported rather than as zero when either count is
+	// missing or null: a zero would understate the cost of the run.
+	for _, tc := range usageCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, plainUsageBody("the answer", tc.field))
+			}))
+			defer server.Close()
+
+			client := NewLLMClient("test-key", server.URL, "test-model")
+			reply, err := client.CompleteMessagesReply(t.Context(), []Message{{Role: "user", Content: "hi"}}, nil)
+			if err != nil {
+				t.Fatalf("CompleteMessagesReply failed: %v", err)
+			}
+			if reply.Content != "the answer" || reply.FinishReason != "stop" {
+				t.Errorf("reply = %+v, want content %q and reason %q", reply, "the answer", "stop")
+			}
+			checkUsage(t, reply.Usage, tc.want)
+		})
+	}
+}
