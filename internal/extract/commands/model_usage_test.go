@@ -221,6 +221,46 @@ func TestExhaustedCallWithoutReplyDoesNotSuppressUsage(t *testing.T) {
 	checkStructuredUsage(t, out, jsShellForm{asJSON: true}, "29", "31")
 }
 
+// Defends the reply/no-reply boundary for HTTP 200 answers the client cannot
+// use. Invalid JSON and a response with no choices are still replies, so their
+// missing or unusable usage makes the run incomplete instead of letting another
+// file's totals pass as the whole run's usage.
+func TestInvalidOKReplySuppressesUsageTotals(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"no choices with usage", `{"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":2000}}`},
+		{"no choices without usage", `{"choices":[]}`},
+		{"malformed JSON", `<html>oops</html>`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := newMapRecorder(t, func(string) (string, int) { return "good part", http.StatusOK })
+			rec.usage = func(string) any { return reportedUsage(29, 31) }
+			rec.rawBody = func(user string) []byte {
+				if strings.Contains(user, "File: bad.txt") {
+					return []byte(tc.body)
+				}
+				return nil
+			}
+			dir := t.TempDir()
+			for _, name := range []string{"bad.txt", "good.txt"} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(name), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			code, out, _ := runCLI(t, "extract-relevant", "--path", dir, "--context", "c", "--json")
+			if code != 1 {
+				t.Fatalf("partial directory run exited %d, want 1:\n%s", code, out)
+			}
+			if rec.calls.Load() != 2 {
+				t.Fatalf("requests = %d, want one bad reply and one good reply", rec.calls.Load())
+			}
+			checkNoUsage(t, out, true)
+		})
+	}
+}
+
 // Defends the zero-reporting cases: an unreported ranking reply suppresses both
 // fields, and commands that never call a model print no invented zero totals.
 func TestUsageAbsentForUnreportedReplyAndNoModelRun(t *testing.T) {

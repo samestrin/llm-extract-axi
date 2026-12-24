@@ -32,6 +32,7 @@ type mapRecorder struct {
 	peak         atomic.Int64
 	finishReason func(user string) string
 	usage        func(user string) any
+	rawBody      func(user string) []byte
 	mu           sync.Mutex
 	prompts      []string
 }
@@ -81,13 +82,19 @@ func newMapRecorder(t *testing.T, reply func(user string) (string, int)) *mapRec
 		if rec.finishReason != nil {
 			choice["finish_reason"] = rec.finishReason(user)
 		}
-		response := map[string]any{"choices": []any{choice}}
-		if rec.usage != nil {
-			if usage := rec.usage(user); usage != nil {
-				response["usage"] = usage
-			}
+		var body []byte
+		if rec.rawBody != nil {
+			body = rec.rawBody(user)
 		}
-		body, _ := json.Marshal(response)
+		if body == nil {
+			response := map[string]any{"choices": []any{choice}}
+			if rec.usage != nil {
+				if usage := rec.usage(user); usage != nil {
+					response["usage"] = usage
+				}
+			}
+			body, _ = json.Marshal(response)
+		}
 		_, _ = w.Write(body)
 	}))
 	t.Cleanup(srv.Close)
