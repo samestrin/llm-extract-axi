@@ -71,13 +71,18 @@ const schemaFeedbackCut = " [cut]"
 type invalidOutputError struct {
 	output, problem string
 	merged          bool
+	cut             bool
 }
 
 func (e *invalidOutputError) Error() string {
-	if e.merged {
-		return "the merged answer of the chunks does not validate against --schema: " + e.problem
+	problem := e.problem
+	if e.cut {
+		problem += "; the model's reply ended at the model's output limit; the cut is the likely cause"
 	}
-	return "the answer does not validate against --schema after one retry: " + e.problem
+	if e.merged {
+		return "the merged answer of the chunks does not validate against --schema: " + problem
+	}
+	return "the answer does not validate against --schema after one retry: " + problem
 }
 
 // resolveSchema prepares a checked schema for validation. The validator
@@ -198,26 +203,27 @@ func schemaFeedback(problem string) string {
 // sendSchemaPrompt makes a --schema extraction call and validates the answer.
 // An invalid answer is asked for once more, the validation errors added to
 // the prompt; an answer invalid again is an invalidOutputError, never
-// returned as data. Each call is counted in model_calls.
-func sendSchemaPrompt(ctx context.Context, client *llmapi.LLMClient, systemPrompt, userPrompt string, timeout int, resolved *jsonschema.Resolved) (string, error) {
+// returned as data. The kept reply's finish reason is returned with its
+// content. Each call is counted in model_calls.
+func sendSchemaPrompt(ctx context.Context, client *llmapi.LLMClient, systemPrompt, userPrompt string, timeout int, resolved *jsonschema.Resolved) (llmapi.Reply, error) {
 	reply, err := sendRelevantPrompt(ctx, client, systemPrompt, userPrompt, timeout, relevantFormat())
 	if err != nil {
-		return "", err
+		return llmapi.Reply{}, err
 	}
-	answer := stripAnswerFence(reply.Content)
-	problem := answerProblemAgainst(answer, resolved)
+	reply.Content = stripAnswerFence(reply.Content)
+	problem := answerProblemAgainst(reply.Content, resolved)
 	if problem == "" {
-		return answer, nil
+		return reply, nil
 	}
 	reply, err = sendRelevantPrompt(ctx, client, systemPrompt, userPrompt+schemaFeedback(problem), timeout, relevantFormat())
 	if err != nil {
-		return "", fmt.Errorf("the retry after an answer that did not validate against --schema failed: %w", err)
+		return llmapi.Reply{}, fmt.Errorf("the retry after an answer that did not validate against --schema failed: %w", err)
 	}
-	answer = stripAnswerFence(reply.Content)
-	if problem := answerProblemAgainst(answer, resolved); problem != "" {
-		return "", &invalidOutputError{output: answer, problem: problem}
+	reply.Content = stripAnswerFence(reply.Content)
+	if problem := answerProblemAgainst(reply.Content, resolved); problem != "" {
+		return llmapi.Reply{}, &invalidOutputError{output: reply.Content, problem: problem, cut: reply.FinishReason == "length"}
 	}
-	return answer, nil
+	return reply, nil
 }
 
 // loadSchema reads and checks a --schema value. A value that starts with "{"

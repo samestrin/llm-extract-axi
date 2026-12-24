@@ -1009,8 +1009,7 @@ Rules:
 	llmPrompts.Add(1)
 
 	if relevantSchema != nil {
-		answer, err := sendSchemaPrompt(ctx, client, systemPrompt, userPrompt, timeout, resolved)
-		return llmapi.Reply{Content: answer}, err
+		return sendSchemaPrompt(ctx, client, systemPrompt, userPrompt, timeout, resolved)
 	}
 	return sendRelevantPrompt(ctx, client, systemPrompt, userPrompt, timeout, nil)
 }
