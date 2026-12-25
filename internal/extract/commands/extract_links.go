@@ -297,7 +297,7 @@ func runExtractLinks(cmd *cobra.Command, args []string) error {
 			if err != nil {
 				cause = fmt.Errorf("LLM ranking failed: %w", err)
 				result.Error = cause.Error()
-				result.Truncated = failedRankingTruncation(found, extractLinksMaxLinks)
+				result.Truncated = failedRankingTruncation(found, extractLinksMaxLinks, replyCut)
 			} else {
 				links = ranked
 				result.Truncated = rankingTruncation(found, extractLinksMaxLinks, replyCut)
@@ -416,10 +416,10 @@ func pathArg(field string) string {
 	return "<" + field + ">"
 }
 
-// failedRankingTruncation says how the input of a ranking that failed was cut
-// down, or returns "" when it was not or no prompt was sent. Every found link
-// is still in the result, unranked.
-func failedRankingTruncation(found, maxLinks int) string {
+// failedRankingTruncation says how the input or reply of a ranking that failed
+// was cut, or returns "" when neither was or no prompt was sent. Every found
+// link is still in the result, unranked.
+func failedRankingTruncation(found, maxLinks int, replyCut bool) string {
 	if llmPrompts.Load() == 0 {
 		return ""
 	}
@@ -429,6 +429,9 @@ func failedRankingTruncation(found, maxLinks int) string {
 	}
 	if llmPromptsCut.Load() > 0 {
 		notes = append(notes, fmt.Sprintf("the failed ranking's input was cut at %d bytes", maxLinksPromptBytes))
+	}
+	if replyCut {
+		notes = append(notes, "the failed ranking's reply ended at the model's output limit")
 	}
 	if len(notes) == 0 {
 		return ""
