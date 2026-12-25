@@ -847,7 +847,10 @@ func TestDocsDescribeLinkRankingOutputCut(t *testing.T) {
 				t.Errorf("%s does not carry the cut note %q, so a reader cannot learn from it that a ranking cut at the output limit says so", path, want)
 			}
 		}
-		if strings.Contains(s, "not output truncation") {
+		// The README's pinned Limits bullet keeps "not output truncation" — it
+		// describes the input limits, which still hold — so the stale-claim check
+		// is scoped to the other two files, where the phrase was reworded away.
+		if path != "README.md" && strings.Contains(s, "not output truncation") {
 			t.Errorf("%s still claims the notes are \"not output truncation\"; the reply cut is reported, so that claim is stale", path)
 		}
 	}
