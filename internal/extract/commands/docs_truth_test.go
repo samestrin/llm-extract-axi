@@ -801,3 +801,54 @@ func TestDocsSayNonHTMLBodyIsAnErrorNotNoLinks(t *testing.T) {
 		t.Error("docs/output.md's exit-code 1 row never names the extract-links non-HTML refusal, so the table under-reports what exits 1")
 	}
 }
+
+// TestDocsDescribeLinkRankingOutputCut defends epic 44's docs truth: a link
+// ranking cut at the model's output limit says so, in plain user terms, in
+// CHANGELOG.md, docs/output.md and the README. The probes run first, so the
+// docs fail only while the code holds the contract they state: a cut ranking
+// reply that still parses is ranked and carries the cut note, and one that
+// does not parse fails naming the output limit. A doc that stays silent about
+// the cut, or still calls the notes output truncation the model commands do
+// not have, fails.
+func TestDocsDescribeLinkRankingOutputCut(t *testing.T) {
+	const rankedCutNote = "the model's reply ended at the model's output limit; the ranking was cut"
+	const failedCutNote = "the failed ranking's reply ended at the model's output limit; every link keeps its page-position score"
+
+	// Probe 1: a cut reply that still parses ranks the links and says so.
+	rec := newMapRecorder(t, func(string) (string, int) {
+		return `{"rankings":[{"index":0,"score":10},{"index":1,"score":95}]}`, http.StatusOK
+	})
+	rec.finishReason = func(string) string { return "length" }
+	code, out, _ := runCLI(t, "extract-links", "--url", linksPage(t), "--context", "documentation", "--json")
+	var r ExtractLinksResult
+	if err := json.Unmarshal([]byte(out), &r); err != nil {
+		t.Fatal(err)
+	}
+	if code != 0 || r.Truncated != rankedCutNote {
+		t.Fatalf("a cut-but-parsable ranking reply did not rank and carry %q; the probe, not the docs, is wrong (exit %d):\n%s", rankedCutNote, code, out)
+	}
+
+	// Probe 2: a cut reply that does not parse fails naming the output limit,
+	// keeps every link unranked and says so in the note.
+	rec2 := newMapRecorder(t, func(string) (string, int) { return `{"rankings":[{"index":0,"score":95}`, http.StatusOK })
+	rec2.finishReason = func(string) string { return "length" }
+	code, out, _ = runCLI(t, "extract-links", "--url", linksPage(t), "--context", "documentation", "--json")
+	if err := json.Unmarshal([]byte(out), &r); err != nil {
+		t.Fatal(err)
+	}
+	if code != 1 || !strings.Contains(r.Error, "output limit") || r.Truncated != failedCutNote {
+		t.Fatalf("a cut-unparsable ranking reply did not fail naming the output limit and carry %q; the probe, not the docs, is wrong (exit %d):\n%s", failedCutNote, code, out)
+	}
+
+	for _, path := range []string{"CHANGELOG.md", "docs/output.md", "README.md"} {
+		s := readRepoFile(t, path)
+		for _, want := range []string{rankedCutNote, failedCutNote} {
+			if !strings.Contains(s, want) {
+				t.Errorf("%s does not carry the cut note %q, so a reader cannot learn from it that a ranking cut at the output limit says so", path, want)
+			}
+		}
+		if strings.Contains(s, "not output truncation") {
+			t.Errorf("%s still claims the notes are \"not output truncation\"; the reply cut is reported, so that claim is stale", path)
+		}
+	}
+}
