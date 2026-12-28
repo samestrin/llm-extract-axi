@@ -211,10 +211,10 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 		}
 		var chatResp ChatResponse
 		if err := json.Unmarshal(body, &chatResp); err != nil {
-			return Reply{}, true, fmt.Errorf("failed to parse response: %w", err)
+			return Reply{}, true, &badReplyError{fmt.Errorf("failed to parse response: %w", err)}
 		}
 		if len(chatResp.Choices) == 0 {
-			return Reply{}, true, errors.New("no choices in response")
+			return Reply{}, true, &badReplyError{errors.New("no choices in response")}
 		}
 		return chatResp.reply(), true, nil
 	}
@@ -267,7 +267,7 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 	// silently-empty review, so it fails loudly.
 	assembled := func() (Reply, bool, error) {
 		if sb.Len() == 0 {
-			return Reply{}, true, errors.New("no content in stream")
+			return Reply{}, true, &badReplyError{errors.New("no content in stream")}
 		}
 		return Reply{Content: sb.String(), FinishReason: finishReason, Usage: parseUsage(usage)}, true, nil
 	}
@@ -312,7 +312,7 @@ func (c *LLMClient) doStreamRequest(ctx context.Context, req ChatRequest, idleTi
 
 	// Stream closed without [DONE]; accept assembled content if any arrived.
 	if sb.Len() == 0 {
-		return Reply{}, receivedAny, errors.New("no content in stream")
+		return Reply{}, receivedAny, &badReplyError{errors.New("no content in stream")}
 	}
 	return Reply{Content: sb.String(), FinishReason: finishReason, Usage: parseUsage(usage)}, true, nil
 }

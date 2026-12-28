@@ -427,8 +427,10 @@ func (c *LLMClient) doRequest(ctx context.Context, req ChatRequest) (Reply, erro
 	return chatResp.reply(), nil
 }
 
-// badReplyError marks a 200 reply that cannot be parsed or has no choices, so
-// the retry loop fails it at once. It renders and unwraps to the error it holds.
+// badReplyError marks a 200 reply that cannot be parsed, has no choices, or is
+// a stream with no content. The plain retry loop fails it at once; the streaming
+// loop does too, unless no bytes arrived. It renders and unwraps to the error it
+// holds.
 type badReplyError struct{ err error }
 
 func (e *badReplyError) Error() string { return e.err.Error() }
