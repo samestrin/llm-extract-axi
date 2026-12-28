@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -294,6 +295,84 @@ func TestLLMClient_Stream_DoneWithoutContent_Errors(t *testing.T) {
 	if !strings.Contains(err.Error(), "no content") {
 		t.Errorf("error = %v, want \"no content in stream\"", err)
 	}
+}
+
+// Defends the streamed path classing an unusable 200 reply as the plain path
+// does: each of these came back as a plain error, so IsBadReply was false for a
+// reply the endpoint did send. The request counts pin the retry behaviour, which
+// the class must not change: only a stream that sent no bytes at all is re-sent.
+func TestLLMClient_Stream_UnusableReplyIsBadReply(t *testing.T) {
+	const maxRetries = 2
+	cases := []struct {
+		name      string
+		sse       bool
+		body      string
+		wantErr   string
+		wantCalls int
+	}{
+		{"plain invalid JSON", false, "{", "failed to parse response: unexpected end of JSON input", 1},
+		{"plain empty choices", false, `{"choices":[]}`, "no choices in response", 1},
+		{"stream without content, [DONE]", true, "data: [DONE]\n\n", "no content in stream", 1},
+		{"stream without content, [DONE] without blank line", true, "data: [DONE]", "no content in stream", 1},
+		{"stream without content, EOF", true, sseChunkBody(""), "no content in stream", 1},
+		{"stream with zero bytes, EOF", true, "", "max retries exceeded after 3 attempts: no content in stream", maxRetries + 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls, err := streamFailure(t, maxRetries, tc.sse, tc.body)
+			if err.Error() != tc.wantErr {
+				t.Errorf("error = %q, want %q", err.Error(), tc.wantErr)
+			}
+			if !IsBadReply(err) {
+				t.Errorf("IsBadReply(%v) = false, want true", err)
+			}
+			if calls != tc.wantCalls {
+				t.Errorf("server invoked %d times, want %d", calls, tc.wantCalls)
+			}
+		})
+	}
+}
+
+// Defends the bad-reply class staying off a chunk that does not parse: that
+// stream broke partway, which is not the same as a reply with no usable body.
+func TestLLMClient_Stream_UnparsedChunkIsNotBadReply(t *testing.T) {
+	calls, err := streamFailure(t, 2, true, "data: {\n\n")
+	if !strings.Contains(err.Error(), "failed to parse stream chunk") {
+		t.Errorf("error = %v, want \"failed to parse stream chunk\"", err)
+	}
+	if IsBadReply(err) {
+		t.Errorf("IsBadReply(%v) = true, want false", err)
+	}
+	if calls != 1 {
+		t.Errorf("server invoked %d times, want exactly 1", calls)
+	}
+}
+
+// streamFailure sends one streaming request to an endpoint that always answers
+// 200 with body, and returns how many requests the endpoint saw and the error.
+func streamFailure(t *testing.T, maxRetries int, sse bool, body string) (int, error) {
+	t.Helper()
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if sse {
+			sseHandler(t, w)
+		} else {
+			w.Header().Set("Content-Type", "application/json")
+		}
+		_, _ = io.WriteString(w, body)
+	}))
+	defer server.Close()
+
+	client := NewLLMClient("test-key", server.URL, "test-model")
+	client.MaxRetries = maxRetries
+	client.sleep = func(_ context.Context, _ time.Duration) error { return nil }
+
+	_, err := client.CompleteMessagesStreamReply(t.Context(), []Message{{Role: "user", Content: "hi"}}, 5*time.Second)
+	if err == nil {
+		t.Fatal("request succeeded, want failure for an unusable reply")
+	}
+	return int(calls.Load()), err
 }
 
 func TestLLMClient_Stream_JSONFallback_SlowBodyIsLive(t *testing.T) {
