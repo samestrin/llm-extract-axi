@@ -274,8 +274,8 @@ func TestUsageAbsentForUnreportedReplyAndNoModelRun(t *testing.T) {
 	checkNoUsage(t, out, true)
 
 	code, out, _ = runCLI(t, "extract-relevant", "--path", writeTemp(t, "empty.txt", ""), "--context", "c", "--json")
-	if code != 0 {
-		t.Fatalf("no-model run exited %d:\n%s", code, out)
+	if code != 1 {
+		t.Fatalf("empty-file refusal exited %d, want 1:\n%s", code, out)
 	}
 	checkNoUsage(t, out, true)
 	if strings.Contains(out, "prompt_tokens") || strings.Contains(out, "completion_tokens") {
