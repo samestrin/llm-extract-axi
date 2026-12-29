@@ -154,3 +154,83 @@ func TestProxyTierFailureKeepsItsHelpStep(t *testing.T) {
 		t.Errorf("help %q: want the 5xx step for the proxy's 502", help)
 	}
 }
+
+// Defends the help[] step of a redirect that cannot be followed: a loop and a
+// 3xx with no usable Location both fell through to the slow-host step, and
+// neither a longer --timeout nor more --retries changes where a server
+// redirects, so the step sent the caller in a circle. A 304 is here because
+// its step must not claim a missing Location, only the redirect.
+func TestRedirectFailureHelpNamesTheRedirect(t *testing.T) {
+	t.Setenv("FETCH_MAX_RETRIES", "0")
+	t.Setenv("FETCH_PROXY_URL", "")
+	t.Setenv("FETCH_FLARESOLVERR_URL", "")
+	redirect := func(status int, location string) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if location != "" {
+				w.Header().Set("Location", location)
+			}
+			w.WriteHeader(status)
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+
+	cases := []struct {
+		name string
+		url  string
+		msg  string
+		want string
+	}{
+		{"loop", redirect(http.StatusFound, "/loop"), "stopped after 10 redirects", "10 redirects"},
+		{"no Location", redirect(http.StatusFound, ""), "HTTP 302", "HTTP 302"},
+		{"Location that does not parse", redirect(http.StatusFound, "http://[bad"), "failed to parse Location header", "redirect"},
+		{"304", redirect(http.StatusNotModified, ""), "HTTP 304", "HTTP 304"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, _ := runCLI(t, "fetch", tc.url)
+			if code != 1 {
+				t.Errorf("exit %d, want 1", code)
+			}
+			doc := axiError(t, stdout)
+			if msg, _ := doc["message"].(string); !strings.Contains(msg, tc.msg) {
+				t.Errorf("message %q does not carry %q", msg, tc.msg)
+			}
+			help := strs(t, doc, "help")
+			for _, line := range help {
+				if strings.Contains(line, "--timeout") || strings.Contains(line, "--retries") {
+					t.Errorf("help %q names a flag that cannot fix a redirect", line)
+				}
+			}
+			for _, want := range []string{tc.want, "redirect", "the same request will fail again"} {
+				if !strings.Contains(help[0], want) {
+					t.Errorf("help[0] %q does not carry %q", help[0], want)
+				}
+			}
+			if strings.Contains(help[0], "Location") {
+				t.Errorf("help[0] %q blames the Location, which a 300 or 304 can carry", help[0])
+			}
+		})
+	}
+}
+
+// Defends the other side: a redirect that was followed to a host that does not
+// answer is a network failure, so it keeps the step that names --timeout.
+func TestRedirectToADeadHostKeepsTheNetworkStep(t *testing.T) {
+	t.Setenv("FETCH_MAX_RETRIES", "0")
+	t.Setenv("FETCH_PROXY_URL", "")
+	t.Setenv("FETCH_FLARESOLVERR_URL", "")
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL
+	dead.Close()
+	srv := httptest.NewServer(http.RedirectHandler(deadURL, http.StatusFound))
+	t.Cleanup(srv.Close)
+
+	code, stdout, _ := runCLI(t, "fetch", srv.URL)
+	if code != 1 {
+		t.Errorf("exit %d, want 1", code)
+	}
+	if help := strs(t, axiError(t, stdout), "help"); !strings.Contains(help[0], "--timeout") {
+		t.Errorf("help[0] %q: want the network step for a dead redirect target", help[0])
+	}
+}
