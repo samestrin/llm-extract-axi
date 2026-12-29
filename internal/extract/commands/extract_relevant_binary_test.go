@@ -96,3 +96,15 @@ func TestExtractRelevantSendsLocalTextWithoutANULInFirst8KiB(t *testing.T) {
 		})
 	}
 }
+
+// Defends against a failed prefix read being treated as permission to send the
+// file: the sniff reports the error instead of defaulting to text.
+func TestBinaryLocalFileReportsOpenError(t *testing.T) {
+	binary, err := binaryLocalFile(filepath.Join(t.TempDir(), "missing.txt"))
+	if err == nil {
+		t.Fatal("binaryLocalFile succeeded on a missing file")
+	}
+	if binary {
+		t.Error("an unreadable file was classed as binary")
+	}
+}
