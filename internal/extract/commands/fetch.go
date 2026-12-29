@@ -806,6 +806,14 @@ func (f *fetchFailure) nextStep() string {
 		return "The server failed; run again later, or with more --retries"
 	case f.status >= 400:
 		return fmt.Sprintf("Check the URL: the server answered HTTP %d, so the same request will fail again", f.status)
+	case f.status >= 300:
+		return fmt.Sprintf("Check the URL: the server answered HTTP %d, a redirect that cannot be followed, so the same request will fail again", f.status)
+	// net/http has no sentinel for these two, only the text, and no response
+	// comes back with either, so the status is 0.
+	case f.status == 0 && strings.Contains(f.err.Error(), "stopped after 10 redirects"):
+		return "Check the URL: it was still redirecting after 10 redirects, so the same request will fail again"
+	case f.status == 0 && strings.Contains(f.err.Error(), "failed to parse Location header"):
+		return "Check the URL: the server sent a redirect to an address that is not a valid URL, so the same request will fail again"
 	}
 	return "Check the URL and the network, then run again; raise --timeout or --retries for a slow host"
 }
