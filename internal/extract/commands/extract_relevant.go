@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/PuerkitoBio/goquery"
@@ -516,7 +518,37 @@ func readCapped(path string, limit int64) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(f, limit+1))
 }
 
+// emptyLocalFile reports whether a file contains only whitespace, reading far
+// enough into a non-empty file to find its first non-whitespace rune.
+func emptyLocalFile(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+	r := bufio.NewReader(f)
+	for {
+		c, _, err := r.ReadRune()
+		if err == io.EOF {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !unicode.IsSpace(c) {
+			return false, nil
+		}
+	}
+}
+
 func processSingleFile(cmd *cobra.Command, client *llmapi.LLMClient, filePath string, result *ExtractRelevantResult) error {
+	empty, err := emptyLocalFile(filePath)
+	if err != nil {
+		return fmt.Errorf("failed to read file: %w", err)
+	}
+	if empty {
+		return fmt.Errorf("cannot read --path %s: file is empty", filePath)
+	}
 	// The model reads no more than --max-chunks chunks, so neither does this.
 	read, err := readChunked(cmd.Context(), client, filePath, extractRelevantContext)
 	if err != nil {
@@ -743,6 +775,7 @@ const (
 	skipOutsidePath = "outside_path"
 	skipNotRegular  = "not_regular"
 	skipUnreadable  = "unreadable"
+	skipEmpty       = "empty"
 )
 
 // collectDirFiles walks root and returns the files a directory run reads,
@@ -815,6 +848,10 @@ func collectDirFiles(root string) ([]string, map[string]int, error) {
 		}
 		if !info.Mode().IsRegular() {
 			skipped[skipNotRegular]++
+			return nil
+		}
+		if empty, err := emptyLocalFile(path); err == nil && empty {
+			skipped[skipEmpty]++
 			return nil
 		}
 		files = append(files, path)
@@ -1280,6 +1317,8 @@ func extractRelevantHelp(result ExtractRelevantResult) []string {
 		help = []string{"Open the page with a browser tool: it has no text without running JavaScript, which llm-extract does not do", usage}
 	case errors.Is(result.cause, errEmptyBody):
 		help = []string{"Check the URL and retry later: the server sent an empty body; 'llm-extract fetch <url>' shows the raw response", usage}
+	case result.Error == "no suitable files found in directory" && len(result.Skipped) == 1 && result.Skipped[skipEmpty] > 0:
+		help = []string{"Add a non-empty text file to the directory: every file was empty", usage}
 	case result.Error != "":
 		help = []string{"Fix the cause named in the error, then run the command again", usage}
 	case len(result.ExtractedParts) == 0:
