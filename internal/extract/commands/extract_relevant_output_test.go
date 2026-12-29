@@ -364,14 +364,14 @@ func TestSchemaDataBesideConflicts(t *testing.T) {
 }
 
 // Defends the empty state under --schema: an input with no content makes no
-// model call and carries no data, and says so outright instead of printing
-// an empty JSON value as if the model had answered.
+// model call, fails with an empty-file error and carries neither data nor a
+// successful zero-result message.
 func TestSchemaEmptyInputCarriesNoData(t *testing.T) {
 	m := newSchemaModel(t, `{"price":3}`)
 	file := writeTemp(t, "empty.txt", "")
 	code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "price", "--schema", priceSchema, "--json")
-	if code != 0 {
-		t.Fatalf("exit %d:\n%s", code, out)
+	if code != 1 {
+		t.Fatalf("exit %d, want 1:\n%s", code, out)
 	}
 	if n := len(m.sent()); n != 0 {
 		t.Fatalf("%d requests, want 0 for an empty input", n)
@@ -380,8 +380,11 @@ func TestSchemaEmptyInputCarriesNoData(t *testing.T) {
 	if _, ok := doc["data"]; ok {
 		t.Errorf("an empty input carries data:\n%s", out)
 	}
-	if doc["message"] != noRelevantMessage || docNumber(doc, "total") != "0" {
-		t.Errorf("message/total = %v/%v, want the explicit zero result:\n%s", doc["message"], doc["total"], out)
+	if !strings.Contains(fmt.Sprint(doc["error"]), file) || !strings.Contains(fmt.Sprint(doc["error"]), "empty") {
+		t.Errorf("error does not name the empty file: %v", doc["error"])
+	}
+	if _, ok := doc["total"]; ok || doc["message"] == noRelevantMessage {
+		t.Errorf("an empty input looks like a successful zero result:\n%s", out)
 	}
 }
 

@@ -30,18 +30,19 @@ func TestPlainPrintsTheCostLine(t *testing.T) {
 		name, answer, input string
 		calls               int
 		wantBody            string
+		wantCode            int
 	}{
-		{"passage", "the passage", "a document", 1, "the passage"},
-		{"none answer", "NONE", "a document", 1, noRelevantMessage},
-		{"empty input", "the passage", "", 0, noRelevantMessage},
+		{"passage", "the passage", "a document", 1, "the passage", 0},
+		{"none answer", "NONE", "a document", 1, noRelevantMessage, 0},
+		{"empty input", "the passage", "", 0, "file is empty", 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			m := newSchemaModel(t, tc.answer)
 			file := writeTemp(t, "page.txt", tc.input)
 			code, out, _ := runCLI(t, "extract-relevant", "--path", file, "--context", "x", "--plain")
-			if code != 0 {
-				t.Fatalf("exit %d:\n%s", code, out)
+			if code != tc.wantCode {
+				t.Fatalf("exit %d, want %d:\n%s", code, tc.wantCode, out)
 			}
 			if tc.calls == 0 {
 				if strings.Contains(out, "model_calls") || strings.Contains(out, "bytes_sent") {
