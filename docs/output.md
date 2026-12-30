@@ -43,7 +43,7 @@ When a URL read fetched the page, the result carries a top-level `tier` field be
 
 ## Saving to a file (`-o`)
 
-`extract-relevant -o FILE` writes the extraction to FILE. FILE is checked before the first model call: a path that cannot be written (a missing directory, a directory, a FIFO, a device or anything else that is not a regular file, no permission) is a usage error (exit 2) and no call is made. What stdout carries depends on the mode:
+`extract-relevant -o FILE` writes the extraction to FILE. FILE is checked before the first model call: a path that cannot be written (a missing directory, a directory, a FIFO, a device or anything else that is not a regular file, no permission) is a usage error (exit 2) and no call is made. When the check cannot create a temporary probe for a new file, the error names the output's directory and the cause (`directory <dir> does not exist`, `directory <dir> is not writable`, or the underlying error), never the temporary probe filename. What stdout carries depends on the mode:
 
 - `--plain`: a four-line summary — `Extracted content written to: <file>`, `Files processed: <n>/<total>`, `Processing time: <seconds>`, and the cost line `model_calls: <n>, bytes_sent: <n>` when a model call was made — then a `Truncated:` or `Note:` line when the run has one.
 - TOON (default) and `--json`: one structured document and nothing else — the result without the passages (and without `data` under `--schema`), which are in FILE (keeping content out of the caller's context is what `-o` is for). It still carries `total`, `total_files`, `processed_files` and `processing_time_s`, `model`, `bytes_sent` and `model_calls` when a model call was sent, the `message` on an empty result, and `help[]` in TOON.
