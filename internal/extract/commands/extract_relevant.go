@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net/http"
 	"net/http/httptrace"
@@ -16,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -482,6 +484,21 @@ func checkWritable(flag, path string) error {
 	refuse := func(err error) error {
 		return output.UsageError(fmt.Errorf("cannot write %s %s: %w", flag, path, err))
 	}
+	refuseDirectory := func(err error) error {
+		var pathErr *fs.PathError
+		if errors.As(err, &pathErr) {
+			err = pathErr.Err
+		}
+		dir := filepath.Dir(path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return output.UsageError(fmt.Errorf("cannot write %s %s: directory %s does not exist", flag, path, dir))
+		case errors.Is(err, fs.ErrPermission):
+			return output.UsageError(fmt.Errorf("cannot write %s %s: directory %s is not writable", flag, path, dir))
+		default:
+			return output.UsageError(fmt.Errorf("cannot write %s %s: directory %s: %w", flag, path, dir, err))
+		}
+	}
 	info, err := os.Stat(path)
 	switch {
 	case err == nil && info.IsDir():
@@ -495,12 +512,12 @@ func checkWritable(flag, path string) error {
 			return refuse(err)
 		}
 		return f.Close()
-	case !errors.Is(err, os.ErrNotExist):
+	case !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR):
 		return refuse(err)
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".llm-extract-check-*")
 	if err != nil {
-		return refuse(err)
+		return refuseDirectory(err)
 	}
 	name := f.Name()
 	_ = f.Close()
