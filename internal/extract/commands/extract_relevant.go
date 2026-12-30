@@ -518,6 +518,21 @@ func readCapped(path string, limit int64) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(f, limit+1))
 }
 
+// binaryLocalFile reports whether the first 8 KiB contain a NUL byte. Invalid
+// UTF-8 alone is still text: local files have no charset conversion step.
+func binaryLocalFile(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = f.Close() }()
+	prefix, err := io.ReadAll(io.LimitReader(f, 8*1024))
+	if err != nil {
+		return false, err
+	}
+	return bytes.IndexByte(prefix, 0) >= 0, nil
+}
+
 // emptyLocalFile reports whether a file contains only whitespace, reading far
 // enough into a non-empty file to find its first non-whitespace rune.
 func emptyLocalFile(path string) (bool, error) {
@@ -548,6 +563,13 @@ func processSingleFile(cmd *cobra.Command, client *llmapi.LLMClient, filePath st
 	}
 	if empty {
 		return fmt.Errorf("cannot read --path %s: file is empty", filePath)
+	}
+	binary, err := binaryLocalFile(filePath)
+	if err != nil {
+		return fmt.Errorf("failed to read file: %w", err)
+	}
+	if binary {
+		return fmt.Errorf("cannot read --path %s: file is binary", filePath)
 	}
 	// The model reads no more than --max-chunks chunks, so neither does this.
 	read, err := readChunked(cmd.Context(), client, filePath, extractRelevantContext)
@@ -776,6 +798,7 @@ const (
 	skipNotRegular  = "not_regular"
 	skipUnreadable  = "unreadable"
 	skipEmpty       = "empty"
+	skipBinary      = "binary"
 )
 
 // collectDirFiles walks root and returns the files a directory run reads,
@@ -848,6 +871,10 @@ func collectDirFiles(root string) ([]string, map[string]int, error) {
 		}
 		if !info.Mode().IsRegular() {
 			skipped[skipNotRegular]++
+			return nil
+		}
+		if binary, err := binaryLocalFile(path); err == nil && binary {
+			skipped[skipBinary]++
 			return nil
 		}
 		if empty, err := emptyLocalFile(path); err == nil && empty {
