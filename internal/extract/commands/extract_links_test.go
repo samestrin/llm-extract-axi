@@ -1195,6 +1195,77 @@ func TestExtractLinksMaxLinksUsageErrorsDoNoWork(t *testing.T) {
 	}
 }
 
+// Defends a blank --context against both of its old outcomes: an empty one was
+// ignored and exited 0 with position ranking the caller did not ask for, and a
+// whitespace one paid for a model call with no question in it. --max-links
+// beside it must not answer with its own "requires --context" error, since the
+// caller did pass --context.
+func TestExtractLinksBlankContextIsUsageErrorAndDoesNoWork(t *testing.T) {
+	const want = "--context needs text to rank links by; drop --context to rank by page position without a model"
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "empty", args: []string{"--context", ""}},
+		{name: "spaces", args: []string{"--context", "   "}},
+		{name: "tab and newline", args: []string{"--context", "\t\n"}},
+		{name: "empty with max-links", args: []string{"--context", "", "--max-links", "5"}},
+		{name: "spaces with max-links", args: []string{"--context", "   ", "--max-links", "5"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var fetches atomic.Int64
+			page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fetches.Add(1)
+				_, _ = w.Write([]byte(`<html><body><p><a href="/a">a</a></p></body></html>`))
+			}))
+			t.Cleanup(page.Close)
+			model, prompts := promptRecorder(t, `{"rankings":[]}`)
+			pointExtractRelevantAt(t, model)
+			args := append([]string{"extract-links", "--url", page.URL, "--plain"}, tc.args...)
+			code, out, stderr := runCLI(t, args...)
+			if code != 2 {
+				t.Errorf("exit = %d, want 2:\n%s", code, out)
+			}
+			if got := strings.TrimSpace(out); got != "Error: "+want {
+				t.Errorf("output = %q, want only the error %q", got, want)
+			}
+			if stderr != "" {
+				t.Errorf("stderr = %q", stderr)
+			}
+			if fetches.Load() != 0 || len(prompts()) != 0 {
+				t.Errorf("usage error did work: %d fetches, %d model calls", fetches.Load(), len(prompts()))
+			}
+		})
+	}
+}
+
+// Defends the run without --context: refusing a blank one must not turn the
+// flag into a required one, and position ranking must stay free of model calls
+// even when a model is configured.
+func TestExtractLinksWithoutContextRanksByPositionWithoutAModel(t *testing.T) {
+	model, prompts := promptRecorder(t, `{"rankings":[]}`)
+	pointExtractRelevantAt(t, model)
+	code, out, stderr := runCLI(t, "extract-links", "--url", linksPage(t), "--json")
+	if code != 0 || stderr != "" {
+		t.Fatalf("exit %d, stderr %q:\n%s", code, stderr, out)
+	}
+	var result ExtractLinksResult
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Links) != 2 || result.Links[0].Text != "Start here" || result.Links[1].Text != "More" {
+		t.Fatalf("links = %+v, want the h1 link then the paragraph link", result.Links)
+	}
+	for i, want := range []int{100, 40} {
+		if got := result.Links[i].ShownScore; got == nil || *got != want {
+			t.Errorf("link %d score = %v, want the position score %d", i, got, want)
+		}
+	}
+	if len(prompts()) != 0 || result.Model != "" {
+		t.Errorf("a run without --context used a model: %d calls, model %q", len(prompts()), result.Model)
+	}
+}
+
 // Defends the flag's compatibility default and the truncated AXI next step:
 // 250 links exceed the default 100, whose help must offer only a raised count
 // bound while leaving the byte cap hard.

@@ -262,6 +262,10 @@ func runExtractLinks(cmd *cobra.Command, args []string) error {
 	if err := atLeast("max-links", extractLinksMaxLinks, 1); err != nil {
 		return err
 	}
+	// Before the --max-links check, which would say the caller left --context out.
+	if cmd.Flags().Changed("context") && strings.TrimSpace(extractLinksContext) == "" {
+		return output.UsageError(errors.New("--context needs text to rank links by; drop --context to rank by page position without a model"))
+	}
 	if cmd.Flags().Changed("max-links") && extractLinksContext == "" {
 		return output.UsageError(errors.New("--max-links requires --context"))
 	}
