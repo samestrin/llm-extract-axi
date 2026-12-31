@@ -959,6 +959,10 @@ func isCredentialName(name string) bool {
 	return false
 }
 
+// errNoSuitableFiles is a directory run that found no file to read. The
+// result's skipped counts say why, and help[] names the reason from them.
+var errNoSuitableFiles = errors.New("no suitable files found in directory")
+
 func processDirectory(cmd *cobra.Command, client *llmapi.LLMClient, dirPath string, result *ExtractRelevantResult) error {
 	// Walk the real directory, so a --path that is itself a link to a
 	// directory is read and the files under it are judged against it.
