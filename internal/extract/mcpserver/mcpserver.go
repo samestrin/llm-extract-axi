@@ -191,7 +191,11 @@ var tools = []tool{
 				return nil, err
 			}
 			out := []string{"extract-links", "--url", a.str("url")}
-			out = a.flagStr(out, "context", "--context")
+			// A blank context passes through too, unlike flagStr: the CLI
+			// refuses it, and dropping it would rank without a model.
+			if c, ok := a["context"].(string); ok {
+				out = append(out, "--context", c)
+			}
 			out = a.flagInt(out, "max_links", "--max-links")
 			out = a.flagStr(out, "via", "--via")
 			return a.flagInt(out, "timeout", "--timeout"), nil
