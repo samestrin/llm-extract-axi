@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -80,6 +81,15 @@ func TestBuildMapsArguments(t *testing.T) {
 			[]string{"extract-links", "--url", "http://x", "--context", "c", "--timeout", "3"}},
 		{"extract_links", `{"url":"http://x","context":"c","max_links":7}`,
 			[]string{"extract-links", "--url", "http://x", "--context", "c", "--max-links", "7"}},
+		// EST-14117: a blank context still reaches the CLI, which refuses it;
+		// dropping it here would rank by page position without a word. Only a
+		// call that leaves context out adds no flag.
+		{"extract_links", `{"url":"http://x","context":""}`,
+			[]string{"extract-links", "--url", "http://x", "--context", ""}},
+		{"extract_links", `{"url":"http://x","context":" \t\n"}`,
+			[]string{"extract-links", "--url", "http://x", "--context", " \t\n"}},
+		{"extract_links", `{"url":"http://x"}`,
+			[]string{"extract-links", "--url", "http://x"}},
 		// Epic 31 T2: both extraction tools pass the selected serving tier to
 		// the CLI; via=direct covers direct-only routing without no_fallback.
 		{"extract_links", `{"url":"http://x","via":"proxy","timeout":3}`,
@@ -497,6 +507,38 @@ help[2]: "Check the URL is reachable, or raise --timeout, then run the command a
 url: "{{U}}"`, "{{U}}", missing)
 	if got := r.Content[0].(*mcp.TextContent).Text; got != wantFail {
 		t.Errorf("failure text:\n got %q\nwant %q", got, wantFail)
+	}
+}
+
+// Defends EST-14117: an MCP caller that asks for model ranking with a blank
+// context must get the CLI's refusal, before the page is fetched. The server
+// used to drop an empty context, so the call came back as a success ranked by
+// page position.
+func TestExtractLinksBlankContextIsRefused(t *testing.T) {
+	bin := buildCLI(t)
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	var fetches atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body><a href="/start">Start here</a></body></html>`))
+	}))
+	t.Cleanup(srv.Close)
+
+	for _, blank := range []string{"", "   "} {
+		raw, err := json.Marshal(map[string]string{"url": srv.URL, "context": blank})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := Run(context.Background(), bin, "extract_links", raw)
+		got := r.Content[0].(*mcp.TextContent).Text
+		if !r.IsError || !strings.Contains(got, "exit status 2") || !strings.Contains(got, "--context needs text to rank links by") {
+			t.Errorf("context %q: want the CLI's usage error, got IsError=%v %q", blank, r.IsError, got)
+		}
+	}
+	if n := fetches.Load(); n != 0 {
+		t.Errorf("a refused call fetched the page %d time(s)", n)
 	}
 }
 
