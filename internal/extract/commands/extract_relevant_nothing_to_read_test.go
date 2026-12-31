@@ -36,7 +36,7 @@ func TestExtractRelevantNothingToReadHelpNamesTheReason(t *testing.T) {
 			files:   map[string]string{"data.txt": binaryBody, "more.md": binaryBody},
 			skipped: map[string]int{skipBinary: 2},
 			want:    "every file was binary",
-			not:     []string{genericErrorHelp, "empty"},
+			not:     []string{genericErrorHelp, "was empty"},
 		},
 		{
 			name:    "all empty",
