@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -99,6 +100,44 @@ func TestExtractRelevantRequiresAContext(t *testing.T) {
 
 	if _, err := runExtractRelevantCmd(t, "--path", t.TempDir()); err == nil {
 		t.Error("extract-relevant ran with no --context")
+	}
+}
+
+// Defends a blank --context: empty was refused, but spaces went to the model, which
+// was paid to answer a question nobody asked. The normal context runs last to
+// prove the fake counts, so zero requests means none were sent.
+func TestExtractRelevantBlankContextIsUsageErrorBeforeAnyModelCall(t *testing.T) {
+	var requests atomic.Int32
+	srv := fakeLLM(t, func(string) string {
+		requests.Add(1)
+		return "found: the needle"
+	})
+	pointExtractRelevantAt(t, srv)
+
+	file := filepath.Join(t.TempDir(), "doc.md")
+	if err := os.WriteFile(file, []byte("hay the needle hay\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, blank := range []string{"", "   ", "\t\n"} {
+		code, doc, out := runDoc(t, "extract-relevant", "--path", file, "--context", blank)
+		if code != 2 {
+			t.Errorf("--context %q exited %d, want 2:\n%s", blank, code, out)
+		}
+		if doc["error"] != true || !strings.Contains(out, "--context is required") {
+			t.Errorf("--context %q: want an error document saying --context is required:\n%s", blank, out)
+		}
+		if n := requests.Swap(0); n != 0 {
+			t.Errorf("--context %q sent %d model requests, want 0", blank, n)
+		}
+	}
+
+	code, _, out := runDoc(t, "extract-relevant", "--path", file, "--context", " needles ")
+	if code != 0 || !strings.Contains(out, "found: the needle") {
+		t.Errorf("a normal --context exited %d, want 0 and the extraction:\n%s", code, out)
+	}
+	if n := requests.Load(); n != 1 {
+		t.Errorf("a normal --context sent %d model requests, want 1", n)
 	}
 }
 
