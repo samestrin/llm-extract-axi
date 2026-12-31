@@ -103,7 +103,7 @@ func TestExtractRelevantRequiresAContext(t *testing.T) {
 	}
 }
 
-// Defends a blank --context: '' was refused, but '   ' went to the model, which
+// Defends a blank --context: empty was refused, but spaces went to the model, which
 // was paid to answer a question nobody asked. The normal context runs last to
 // prove the fake counts, so zero requests means none were sent.
 func TestExtractRelevantBlankContextIsUsageErrorBeforeAnyModelCall(t *testing.T) {
