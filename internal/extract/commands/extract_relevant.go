@@ -959,6 +959,10 @@ func isCredentialName(name string) bool {
 	return false
 }
 
+// errNoSuitableFiles is a directory run that found no file to read. The
+// result's skipped counts say why, and help[] names the reason from them.
+var errNoSuitableFiles = errors.New("no suitable files found in directory")
+
 func processDirectory(cmd *cobra.Command, client *llmapi.LLMClient, dirPath string, result *ExtractRelevantResult) error {
 	// Walk the real directory, so a --path that is itself a link to a
 	// directory is read and the files under it are judged against it.
@@ -981,7 +985,7 @@ func processDirectory(cmd *cobra.Command, client *llmapi.LLMClient, dirPath stri
 	result.TotalFiles = len(files)
 
 	if len(files) == 0 {
-		return fmt.Errorf("no suitable files found in directory")
+		return errNoSuitableFiles
 	}
 
 	// Process files concurrently using batch processor
@@ -1361,8 +1365,8 @@ func extractRelevantHelp(result ExtractRelevantResult) []string {
 		help = []string{"Open the page with a browser tool: it has no text without running JavaScript, which llm-extract does not do", usage}
 	case errors.Is(result.cause, errEmptyBody):
 		help = []string{"Check the URL and retry later: the server sent an empty body; 'llm-extract fetch <url>' shows the raw response", usage}
-	case result.Error == "no suitable files found in directory" && len(result.Skipped) == 1 && result.Skipped[skipEmpty] > 0:
-		help = []string{"Add a non-empty text file to the directory: every file was empty", usage}
+	case errors.Is(result.cause, errNoSuitableFiles) && contentlessReasons(result.Skipped) != "":
+		help = []string{"Add a non-empty text file to the directory: every file was " + contentlessReasons(result.Skipped), usage}
 	case result.Error != "":
 		help = []string{"Fix the cause named in the error, then run the command again", usage}
 	case len(result.ExtractedParts) == 0:
@@ -1378,6 +1382,25 @@ func extractRelevantHelp(result ExtractRelevantResult) []string {
 		help = append(help, "Narrow --context and run again: llm-extract extract-relevant --path "+pathArg(field)+" --context '<narrower topic>'")
 	}
 	return help
+}
+
+// contentlessReasons names why a directory run had nothing to read when every
+// skipped file was empty or binary: "empty", "binary" or "empty or binary". It
+// returns "" when nothing was skipped or any file was skipped for another
+// reason, so help never names only part of the cause.
+func contentlessReasons(skipped map[string]int) string {
+	for reason := range skipped {
+		if reason != skipEmpty && reason != skipBinary {
+			return ""
+		}
+	}
+	var reasons []string
+	for _, reason := range []string{skipEmpty, skipBinary} {
+		if skipped[reason] > 0 {
+			reasons = append(reasons, reason)
+		}
+	}
+	return strings.Join(reasons, " or ")
 }
 
 // costLine renders the run's model cost as one line for the text output,
