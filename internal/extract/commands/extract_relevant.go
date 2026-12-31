@@ -330,8 +330,7 @@ func runExtractRelevant(cmd *cobra.Command, args []string) error {
 	if targetPath == "" {
 		return output.UsageError(fmt.Errorf("--path is required"))
 	}
-	// A blank --context is as missing as an absent one: refused before a model is
-	// paid to answer no question.
+	// A blank --context is as missing as an absent one: refused before a paid call.
 	if strings.TrimSpace(extractRelevantContext) == "" {
 		return output.UsageError(fmt.Errorf("--context is required"))
 	}
